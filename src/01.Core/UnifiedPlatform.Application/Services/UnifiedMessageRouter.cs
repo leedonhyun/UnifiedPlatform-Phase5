@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using UnifiedPlatform.Application.Abstractions;
@@ -25,6 +26,18 @@ public sealed class UnifiedMessageRouter
     private readonly IOffsetCommitStore? _offsetStore;
     private readonly IWebRtcCallSessionStore? _callStore;
     private readonly string _nodeId;
+
+    // 방(RoomId)별 현재 진행 중인 통화/화면 공유 세션 정보 (중간 입장자 자동 초대용)
+    private readonly ConcurrentDictionary<string, ActiveRoomCallInfo> _activeRoomCalls = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed record ActiveRoomCallInfo(
+        string CallId,
+        string RoomId,
+        string HostUserId,
+        string HostDeviceId,
+        WebRtcMediaKind MediaKind,
+        DateTimeOffset UpdatedAt
+    );
 
     public UnifiedMessageRouter(
         IConnectionRegistry registry,
@@ -113,6 +126,32 @@ public sealed class UnifiedMessageRouter
                     }
 
                     await PushActiveDevicesToUserAsync(session.UserId, ct);
+
+                    // 방(Room)에 이미 진행 중인 WebRTC 통화/화면 공유가 있다면 새로 입장한 클라이언트에게 0x03으로 현재 활성 통화 정보를 안내
+                    if (!string.IsNullOrWhiteSpace(msg.Target) &&
+                        _activeRoomCalls.TryGetValue(msg.Target, out var activeCall))
+                    {
+                        if (!(activeCall.HostUserId == session.UserId && activeCall.HostDeviceId == session.DeviceId))
+                        {
+                            var activeInvite = new OutboundControlMessage(
+                                Type: "CALL_INVITE",
+                                Room: msg.Target,
+                                From: activeCall.HostUserId,
+                                DeviceId: activeCall.HostDeviceId,
+                                Node: _nodeId,
+                                Ts: DateTimeOffset.UtcNow,
+                                CallId: activeCall.CallId,
+                                CallState: WebRtcCallState.Connected.ToString(),
+                                MediaKind: activeCall.MediaKind.ToString(),
+                                ActiveCallId: activeCall.CallId,
+                                ActiveMediaKind: activeCall.MediaKind.ToString()
+                            );
+
+                            var inviteBytes = Encoding.UTF8.GetBytes(
+                                JsonSerializer.Serialize(activeInvite, PlatformJsonContext.Default.OutboundControlMessage));
+                            await sender.EnqueueFrameAsync(FrameChannelType.WebRtcSignaling, inviteBytes, ct);
+                        }
+                    }
                     break;
                 }
 
@@ -251,11 +290,6 @@ public sealed class UnifiedMessageRouter
         await sender.EnqueueFrameAsync(FrameChannelType.ControlAndChat, bytes, ct);
     }
 
-    /// <summary>
-    /// [Phase 4] 0x03 WebRTC 시그널링 상태 머신 처리:
-    /// CALL_INVITE -> CALL_ACCEPT / CALL_REJECT -> OFFER / ANSWER / ICE_CANDIDATE -> CALL_HANGUP
-    /// 모든 시그널링 패킷은 일관되게 0x03(WebRtcSignaling) 채널로 전달됩니다.
-    /// </summary>
     private async ValueTask HandleWebRtcSignalingAsync(
         IClientConnection sender,
         ReadOnlySequence<byte> payload,
@@ -272,73 +306,95 @@ public sealed class UnifiedMessageRouter
 
         WebRtcCallState? resultingState = null;
 
+        switch (signalType)
+        {
+            case "CALL_INVITE":
+                _activeRoomCalls[msg.Target] = new ActiveRoomCallInfo(
+                    CallId: callId,
+                    RoomId: msg.Target,
+                    HostUserId: sender.Session.UserId,
+                    HostDeviceId: sender.Session.DeviceId,
+                    MediaKind: mediaKind,
+                    UpdatedAt: now);
+                resultingState = WebRtcCallState.Ringing;
+                break;
+
+            case "CALL_ACCEPT":
+            case "OFFER":
+                _activeRoomCalls.AddOrUpdate(
+                    msg.Target,
+                    _ => new ActiveRoomCallInfo(
+                        CallId: callId,
+                        RoomId: msg.Target,
+                        HostUserId: sender.Session.UserId,
+                        HostDeviceId: sender.Session.DeviceId,
+                        MediaKind: mediaKind,
+                        UpdatedAt: now),
+                    (_, prev) => prev with { UpdatedAt = now });
+                resultingState = WebRtcCallState.Connected;
+                break;
+
+            case "CALL_HANGUP":
+                _activeRoomCalls.TryRemove(msg.Target, out _);
+                resultingState = WebRtcCallState.Ended;
+                break;
+
+            case "CALL_REJECT":
+                resultingState = WebRtcCallState.Ended;
+                break;
+        }
+
         if (_callStore is not null)
         {
             var existing = await _callStore.GetAsync(callId, ct);
             switch (signalType)
             {
                 case "CALL_INVITE":
-                    {
-                        var created = new WebRtcCallSession(
-                            CallId: callId,
-                            RoomId: msg.Target,
-                            CallerUserId: sender.Session.UserId,
-                            CallerDeviceId: sender.Session.DeviceId,
-                            TargetUserId: msg.TargetUserId,
-                            TargetDeviceId: msg.TargetDeviceId,
-                            MediaKind: mediaKind,
-                            State: WebRtcCallState.Ringing,
-                            CreatedAt: now,
-                            UpdatedAt: now);
-                        await _callStore.UpsertAsync(created, ct);
-                        resultingState = WebRtcCallState.Ringing;
-                        break;
-                    }
+                    await _callStore.UpsertAsync(new WebRtcCallSession(
+                        CallId: callId,
+                        RoomId: msg.Target,
+                        CallerUserId: sender.Session.UserId,
+                        CallerDeviceId: sender.Session.DeviceId,
+                        TargetUserId: msg.TargetUserId,
+                        TargetDeviceId: msg.TargetDeviceId,
+                        MediaKind: mediaKind,
+                        State: WebRtcCallState.Ringing,
+                        CreatedAt: now,
+                        UpdatedAt: now), ct);
+                    break;
 
                 case "CALL_ACCEPT":
                 case "OFFER":
-                    {
-                        var baseSession = existing ?? new WebRtcCallSession(
-                            CallId: callId,
-                            RoomId: msg.Target,
-                            CallerUserId: sender.Session.UserId,
-                            CallerDeviceId: sender.Session.DeviceId,
-                            TargetUserId: msg.TargetUserId,
-                            TargetDeviceId: msg.TargetDeviceId,
-                            MediaKind: mediaKind,
-                            State: WebRtcCallState.Ringing,
-                            CreatedAt: now,
-                            UpdatedAt: now);
+                    var baseSession = existing ?? new WebRtcCallSession(
+                        CallId: callId,
+                        RoomId: msg.Target,
+                        CallerUserId: sender.Session.UserId,
+                        CallerDeviceId: sender.Session.DeviceId,
+                        TargetUserId: msg.TargetUserId,
+                        TargetDeviceId: msg.TargetDeviceId,
+                        MediaKind: mediaKind,
+                        State: WebRtcCallState.Ringing,
+                        CreatedAt: now,
+                        UpdatedAt: now);
 
-                        var updated = baseSession with
-                        {
-                            State = WebRtcCallState.Connected,
-                            UpdatedAt= now
-                        };
-                        await _callStore.UpsertAsync(updated, ct);
-                        resultingState = WebRtcCallState.Connected;
-                        break;
-                    }
+                    await _callStore.UpsertAsync(baseSession with
+                    {
+                        State = WebRtcCallState.Connected,
+                        UpdatedAt= now
+                    }, ct);
+                    break;
 
                 case "CALL_REJECT":
                 case "CALL_HANGUP":
+                    if (existing is not null)
                     {
-                        if (existing is not null)
+                        await _callStore.UpsertAsync(existing with
                         {
-                            var ended = existing with
-                            {
-                                State = WebRtcCallState.Ended,
-                                UpdatedAt= now,
-                                EndReason= msg.Reason ?? signalType
-                            };
-                            await _callStore.UpsertAsync(ended, ct);
-                        }
-                        resultingState = WebRtcCallState.Ended;
-                        break;
+                            State = WebRtcCallState.Ended,
+                            UpdatedAt= now,
+                            EndReason= msg.Reason ?? signalType
+                        }, ct);
                     }
-
-                default:
-                    resultingState = existing?.State;
                     break;
             }
         }
@@ -358,7 +414,6 @@ public sealed class UnifiedMessageRouter
 
         var outJson = JsonSerializer.Serialize(signalOut, PlatformJsonContext.Default.OutboundControlMessage);
 
-        // 대상 사용자(TargetUserId)가 지정되면 해당 사용자/기기로, 비어 있으면 방(Room) 전체 구독자에게 0x03 채널로 전송
         if (!string.IsNullOrWhiteSpace(msg.TargetUserId))
         {
             await _backplane.PublishAsync(
@@ -397,7 +452,7 @@ public sealed class UnifiedMessageRouter
     {
         var conns = _registry.GetUserConnections(userId);
         var devices = conns.Select(c => new DeviceSummaryDto(
-            c.Session.ConnectionId,
+            c.Session.ConnectionId.ToString(),
             c.Session.DeviceId,
             c.Session.DeviceName,
             c.Session.Platform.ToString(),

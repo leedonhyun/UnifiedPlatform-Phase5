@@ -21,3 +21,5 @@ public sealed record ClusterEnvelope(
     string? JsonPayload = null,
     byte[]? BinaryPayload = null
 );
+
+

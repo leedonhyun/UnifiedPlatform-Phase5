@@ -312,15 +312,20 @@
     let ws = null;
     let uploadPaused = false;
 
-    // WebRTC 상태 변수
-    let pc = null;
+    // 다중 피어(Multi-Peer) WebRTC 상태 관리
+    // peerKey = `${userId}:${deviceId}`
+    const peerConnections = new Map();
+    const pendingIceMap = new Map();
+    const incomingInvitesByCall = new Map();
+    const incomingOffersByCall = new Map();
+
     let localStream = null;
     let activeCallId = null;
-    let pendingIncomingCall = null;
-    let pendingOfferPkt = null;
-    let pendingIceCandidates = [];
-    let remotePeerUser = null;
-    let remotePeerDevice = null;
+    let activeMediaKind = "ScreenShare";
+    let isCaller = false;
+    let latestIncomingCallId = null;
+
+    const getPeerKey = (userId, devId) => `${userId || ""}:${devId || ""}`;
 
     const getOffsetKey = (room) => `urdep_offset_${deviceId}_${room}`;
     let lastSeenOffset = Number(sessionStorage.getItem(getOffsetKey(roomInput.value.trim())) || "0");
@@ -377,7 +382,7 @@
         });
         const vTrack = localStream.getVideoTracks()[0];
         if (vTrack && "contentHint" in vTrack) {
-          vTrack.contentHint = "detail"; // 터미널/코드 텍스트 선명도 우선
+          vTrack.contentHint = "detail";
         }
       } else if (kind === "Both") {
         const cam = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
@@ -394,22 +399,24 @@
       return localStream;
     }
 
-    async function createPeerConnection(callId, targetUserId, targetDeviceId, attachLocalTracks) {
-      if (pc) {
-        try { pc.close(); } catch {}
+    async function getOrCreatePeerConnection(callId, peerUserId, peerDeviceId, attachLocalTracks) {
+      const key = getPeerKey(peerUserId, peerDeviceId);
+      if (peerConnections.has(key)) {
+        try { peerConnections.get(key).close(); } catch {}
+        peerConnections.delete(key);
       }
+
       const rtcConfig = await fetchIceConfig();
-      pc = new RTCPeerConnection(rtcConfig);
-      remotePeerUser = targetUserId || null;
-      remotePeerDevice = targetDeviceId || null;
+      const peer = new RTCPeerConnection(rtcConfig);
+      peerConnections.set(key, peer);
 
       if (attachLocalTracks && localStream) {
         for (const track of localStream.getTracks()) {
-          pc.addTrack(track, localStream);
+          peer.addTrack(track, localStream);
         }
       }
 
-      pc.ontrack = (ev) => {
+      peer.ontrack = (ev) => {
         if (ev.streams && ev.streams[0]) {
           remoteVideo.srcObject = ev.streams[0];
         } else {
@@ -421,36 +428,39 @@
         if (zoomModal.classList.contains("open")) {
           zoomedVideo.srcObject = remoteVideo.srcObject;
         }
-        callStatusText.textContent = `[P2P 스트림 수신 중] CallId=${callId}`;
+        callStatusText.textContent = `[P2P 스트림 수신 중] CallId=${callId} ← ${peerUserId} (${peerDeviceId})`;
       };
 
-      pc.oniceconnectionstatechange = () => {
-        if (!pc) return;
-        callStatusText.textContent = `[WebRTC ICE: ${pc.iceConnectionState}] CallId=${callId}`;
+      peer.oniceconnectionstatechange = () => {
+        callStatusText.textContent = `[WebRTC ICE (${peerDeviceId}): ${peer.iceConnectionState}] CallId=${callId}`;
       };
 
-      pc.onicecandidate = (ev) => {
+      peer.onicecandidate = (ev) => {
         if (ev.candidate) {
           sendSignalJson({
             type: "ICE_CANDIDATE",
             target: roomInput.value.trim() || "room-101",
-            targetUserId: remotePeerUser,
-            targetDeviceId: remotePeerDevice,
+            targetUserId: peerUserId,
+            targetDeviceId: peerDeviceId || null,
             callId,
             data: JSON.stringify(ev.candidate)
           });
         }
       };
 
-      return pc;
+      return peer;
     }
 
-    async function flushPendingIceCandidates() {
-      if (!pc || !pc.remoteDescription) return;
-      while (pendingIceCandidates.length > 0) {
-        const cand = pendingIceCandidates.shift();
+    async function flushPendingIceForPeer(peerUserId, peerDeviceId) {
+      const key = getPeerKey(peerUserId, peerDeviceId);
+      const peer = peerConnections.get(key);
+      const queue = pendingIceMap.get(key);
+      if (!peer || !peer.remoteDescription || !queue) return;
+
+      while (queue.length > 0) {
+        const cand = queue.shift();
         try {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
+          await peer.addIceCandidate(new RTCIceCandidate(cand));
         } catch (e) {
           console.warn("ICE candidate 추가 실패:", e);
         }
@@ -461,10 +471,14 @@
       if (zoomModal.classList.contains("open")) {
         closeZoomModal();
       }
-      if (pc) {
-        try { pc.close(); } catch {}
-        pc = null;
+      for (const peer of peerConnections.values()) {
+        try { peer.close(); } catch {}
       }
+      peerConnections.clear();
+      pendingIceMap.clear();
+      incomingInvitesByCall.clear();
+      incomingOffersByCall.clear();
+
       if (localStream) {
         localStream.getTracks().forEach(t => t.stop());
         localStream = null;
@@ -472,28 +486,29 @@
       localVideo.srcObject = null;
       remoteVideo.srcObject = null;
       activeCallId = null;
-      pendingIncomingCall = null;
-      pendingOfferPkt = null;
-      pendingIceCandidates = [];
-      remotePeerUser = null;
-      remotePeerDevice = null;
+      isCaller = false;
+      latestIncomingCallId = null;
       btnAcceptCall.disabled = true;
       btnRejectCall.disabled = true;
       btnHangupCall.disabled = true;
       callStatusText.textContent = reasonText || "통화 종료됨";
     }
 
+    // 발신 측: 미디어 획득 후 CALL_INVITE 브로드캐스트 -> 각 수신자가 CALL_ACCEPT를 보내면 수신자 기기별로 개별 OFFER 생성!
     btnInviteCall.onclick = async () => {
       const roomId = roomInput.value.trim() || "room-101";
       const targetUser = targetUserInput.value.trim() || null;
       const kind = mediaKindSelect.value;
+
+      cleanupCall("새 호출 준비 중...");
       activeCallId = "call-" + Math.random().toString(36).substring(2, 10);
-      pendingIceCandidates = [];
+      activeMediaKind = kind;
+      isCaller = true;
 
       try {
         await acquireLocalMedia(kind);
         btnHangupCall.disabled = false;
-        callStatusText.textContent = `[호출 및 SDP Offer 전송 중] CallId=${activeCallId} (${kind})`;
+        callStatusText.textContent = `[호출 요청 전송됨] CallId=${activeCallId} (${kind}) — 수신 측 수락 대기 중`;
 
         sendSignalJson({
           type: "CALL_INVITE",
@@ -502,56 +517,41 @@
           callId: activeCallId,
           mediaKind: kind
         });
-
-        const peer = await createPeerConnection(activeCallId, targetUser, null, true);
-        const offer = await peer.createOffer();
-        await peer.setLocalDescription(offer);
-
-        sendSignalJson({
-          type: "OFFER",
-          target: roomId,
-          targetUserId: targetUser,
-          callId: activeCallId,
-          mediaKind: kind,
-          data: JSON.stringify(offer)
-        });
       } catch (err) {
+        isCaller = false;
         appendLog(`[미디어/호출 오류] ${err.message}`, "warn");
       }
     };
 
+    // 수신 측: '수락' 클릭 시 발신자에게 CALL_ACCEPT를 회신하여 발신자가 나만을 위한 전용 OFFER를 보내도록 요청
+    // (이미 OFFER가 도착해 있다면 즉시 ANSWER 회신)
     btnAcceptCall.onclick = async () => {
-      const basePkt = pendingOfferPkt || pendingIncomingCall;
-      if (!basePkt) return;
+      const cid = latestIncomingCallId;
+      const invitePkt = cid ? (incomingInvitesByCall.get(cid) || incomingOffersByCall.get(cid)) : null;
+      if (!invitePkt) return;
 
-      activeCallId = basePkt.callId;
+      activeCallId = invitePkt.callId;
+      isCaller = false;
       btnAcceptCall.disabled = true;
       btnRejectCall.disabled = true;
       btnHangupCall.disabled = false;
 
       try {
-        const kind = basePkt.mediaKind || "ScreenShare";
+        const kind = invitePkt.mediaKind || "ScreenShare";
         if (kind === "AudioVideo" || kind === "Both") {
           try {
             await acquireLocalMedia("AudioVideo");
           } catch {}
         }
 
-        const roomId = basePkt.room || (roomInput.value.trim() || "room-101");
-        sendSignalJson({
-          type: "CALL_ACCEPT",
-          target: roomId,
-          targetUserId: basePkt.from,
-          targetDeviceId: basePkt.deviceId,
-          callId: activeCallId,
-          mediaKind: kind
-        });
+        const roomId = invitePkt.room || (roomInput.value.trim() || "room-101");
+        const peer = await getOrCreatePeerConnection(activeCallId, invitePkt.from, invitePkt.deviceId, Boolean(localStream));
 
-        const peer = await createPeerConnection(activeCallId, basePkt.from, basePkt.deviceId, Boolean(localStream));
-
-        if (pendingOfferPkt && pendingOfferPkt.data) {
-          await peer.setRemoteDescription(new RTCSessionDescription(JSON.parse(pendingOfferPkt.data)));
-          await flushPendingIceCandidates();
+        // 혹시 OFFER가 먼저 도착해 있었다면 즉시 ANSWER 처리
+        const existingOffer = incomingOffersByCall.get(activeCallId);
+        if (existingOffer && existingOffer.data) {
+          await peer.setRemoteDescription(new RTCSessionDescription(JSON.parse(existingOffer.data)));
+          await flushPendingIceForPeer(invitePkt.from, invitePkt.deviceId);
 
           const answer = await peer.createAnswer();
           await peer.setLocalDescription(answer);
@@ -559,21 +559,32 @@
           sendSignalJson({
             type: "ANSWER",
             target: roomId,
-            targetUserId: basePkt.from,
-            targetDeviceId: basePkt.deviceId,
+            targetUserId: invitePkt.from,
+            targetDeviceId: invitePkt.deviceId,
             callId: activeCallId,
             data: JSON.stringify(answer)
           });
+          callStatusText.textContent = `[P2P 응답 완료] CallId=${activeCallId} ↔ ${invitePkt.from} (${invitePkt.deviceId})`;
+        } else {
+          // 발신자에게 CALL_ACCEPT를 보내면 발신자가 이 기기(deviceId) 전용 OFFER를 즉시 생성해서 보냄
+          sendSignalJson({
+            type: "CALL_ACCEPT",
+            target: roomId,
+            targetUserId: invitePkt.from,
+            targetDeviceId: invitePkt.deviceId,
+            callId: activeCallId,
+            mediaKind: kind
+          });
+          callStatusText.textContent = `[수락 전송 완료] CallId=${activeCallId} — 발신 측 Offer 수신 대기 중`;
         }
-
-        callStatusText.textContent = `[P2P 연결 수락 완료] CallId=${activeCallId} ↔ ${basePkt.from}`;
       } catch (err) {
         appendLog(`[통화 수락 오류] ${err.message}`, "warn");
       }
     };
 
     btnRejectCall.onclick = () => {
-      const pkt = pendingOfferPkt || pendingIncomingCall;
+      const cid = latestIncomingCallId;
+      const pkt = cid ? (incomingInvitesByCall.get(cid) || incomingOffersByCall.get(cid)) : null;
       if (!pkt) return;
       sendSignalJson({
         type: "CALL_REJECT",
@@ -587,13 +598,12 @@
     };
 
     btnHangupCall.onclick = () => {
-      const cid = activeCallId || pendingOfferPkt?.callId || pendingIncomingCall?.callId;
-      const targetUser = remotePeerUser || pendingOfferPkt?.from || pendingIncomingCall?.from || (targetUserInput.value.trim() || null);
+      const targetUser = targetUserInput.value.trim() || null;
       sendSignalJson({
         type: "CALL_HANGUP",
         target: roomInput.value.trim() || "room-101",
         targetUserId: targetUser,
-        callId: cid,
+        callId: activeCallId || latestIncomingCallId,
         reason: "HANGUP"
       });
       cleanupCall("통화/화면 공유를 종료했습니다.");
@@ -676,38 +686,89 @@
           const pkt = JSON.parse(decoder.decode(payload));
           if (pkt.from === currentUser && pkt.deviceId === deviceId) return;
 
+          const peerKey = getPeerKey(pkt.from, pkt.deviceId);
+
           if (pkt.type === "CALL_INVITE") {
-            pendingIncomingCall = pkt;
+            incomingInvitesByCall.set(pkt.callId, pkt);
+            latestIncomingCallId = pkt.callId;
             btnAcceptCall.disabled = false;
             btnRejectCall.disabled = false;
             callStatusText.textContent = `[수신 요청] ${pkt.from} (${pkt.deviceId}) 님의 ${pkt.mediaKind} 요청 — '수락'을 누르세요`;
             appendLog(`[WebRTC 수신] <b>${pkt.from}</b> (${pkt.deviceId}) 님의 ${pkt.mediaKind} 요청 (CallId=${pkt.callId})`, "live");
+
+          } else if (pkt.type === "CALL_ACCEPT" && isCaller && localStream) {
+            // 발신 측: 기존 통화 중이든 새로 입장한 참여자든 수락한 기기(pkt.from, pkt.deviceId) 전용 RTCPeerConnection과 OFFER를 1:1로 생성해 전송
+            const targetCallId = pkt.callId || activeCallId;
+            const peer = await getOrCreatePeerConnection(targetCallId, pkt.from, pkt.deviceId, true);
+            const offer = await peer.createOffer();
+            await peer.setLocalDescription(offer);
+
+            sendSignalJson({
+              type: "OFFER",
+              target: pkt.room || roomId,
+              targetUserId: pkt.from,
+              targetDeviceId: pkt.deviceId,
+              callId: targetCallId,
+              mediaKind: activeMediaKind,
+              data: JSON.stringify(offer)
+            });
+            callStatusText.textContent = `[1:1 Offer 전송] ${pkt.from} (${pkt.deviceId}) 님에게 공유 화면 Offer 전송 완료`;
+
           } else if (pkt.type === "OFFER" && pkt.data) {
-            pendingOfferPkt = pkt;
-            btnAcceptCall.disabled = false;
-            btnRejectCall.disabled = false;
-            if (!pendingIncomingCall) {
-              callStatusText.textContent = `[수신 Offer] ${pkt.from} (${pkt.deviceId}) 님의 연결 요청 — '수락'을 누르세요`;
+            incomingOffersByCall.set(pkt.callId, pkt);
+            // 이미 수락 버튼을 누른 상태(activeCallId === pkt.callId)라면 즉시 ANSWER 생성 및 회신
+            if (activeCallId === pkt.callId) {
+              const peer = await getOrCreatePeerConnection(pkt.callId, pkt.from, pkt.deviceId, Boolean(localStream));
+              await peer.setRemoteDescription(new RTCSessionDescription(JSON.parse(pkt.data)));
+              await flushPendingIceForPeer(pkt.from, pkt.deviceId);
+
+              const answer = await peer.createAnswer();
+              await peer.setLocalDescription(answer);
+
+              sendSignalJson({
+                type: "ANSWER",
+                target: pkt.room || roomId,
+                targetUserId: pkt.from,
+                targetDeviceId: pkt.deviceId,
+                callId: pkt.callId,
+                data: JSON.stringify(answer)
+              });
+              callStatusText.textContent = `[P2P Answer 전송 완료] CallId=${pkt.callId} ↔ ${pkt.from} (${pkt.deviceId})`;
+            } else {
+              latestIncomingCallId = pkt.callId;
+              btnAcceptCall.disabled = false;
+              btnRejectCall.disabled = false;
             }
-          } else if (pkt.type === "CALL_ACCEPT") {
-            remotePeerUser = pkt.from;
-            remotePeerDevice = pkt.deviceId;
-            callStatusText.textContent = `[상대방 수락] ${pkt.from} (${pkt.deviceId}) — P2P 미디어 협상 중`;
-          } else if (pkt.type === "ANSWER" && pkt.data && pc) {
-            remotePeerUser = pkt.from;
-            remotePeerDevice = pkt.deviceId;
-            await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(pkt.data)));
-            await flushPendingIceCandidates();
-            callStatusText.textContent = `[P2P 화면/화상 연결됨] CallId=${pkt.callId} ↔ ${pkt.from}`;
+
+          } else if (pkt.type === "ANSWER" && pkt.data) {
+            const peer = peerConnections.get(peerKey);
+            if (peer) {
+              await peer.setRemoteDescription(new RTCSessionDescription(JSON.parse(pkt.data)));
+              await flushPendingIceForPeer(pkt.from, pkt.deviceId);
+              callStatusText.textContent = `[P2P 화면/화상 연결됨] CallId=${pkt.callId} ↔ ${pkt.from} (${pkt.deviceId})`;
+            }
+
           } else if (pkt.type === "ICE_CANDIDATE" && pkt.data) {
             const cand = JSON.parse(pkt.data);
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            const peer = peerConnections.get(peerKey);
+            if (peer && peer.remoteDescription) {
+              await peer.addIceCandidate(new RTCIceCandidate(cand));
             } else {
-              pendingIceCandidates.push(cand);
+              if (!pendingIceMap.has(peerKey)) {
+                pendingIceMap.set(peerKey, []);
+              }
+              pendingIceMap.get(peerKey).push(cand);
             }
-          } else if (pkt.type === "CALL_REJECT" || pkt.type === "CALL_HANGUP") {
-            cleanupCall(`상대방(${pkt.from})이 ${pkt.type} 처리했습니다.`);
+
+          } else if (pkt.type === "CALL_REJECT") {
+            appendLog(`[WebRTC 거절] <b>${pkt.from}</b> (${pkt.deviceId}) 님이 요청을 거절했습니다.`, "warn");
+            if (peerConnections.size === 0 && !isCaller) {
+              cleanupCall(`상대방(${pkt.from})이 거절했습니다.`);
+            }
+          } else if (pkt.type === "CALL_HANGUP") {
+            if (pkt.callId === activeCallId || pkt.callId === latestIncomingCallId) {
+              cleanupCall(`상대방(${pkt.from})이 통화/화면 공유를 종료했습니다.`);
+            }
           }
         }
       };

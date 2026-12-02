@@ -1,19 +1,30 @@
 using System.Text.Json.Serialization;
 using UnifiedPlatform.Application.Abstractions;
+using UnifiedPlatform.Domain.Events;
 
 namespace UnifiedPlatform.Application.Contracts;
 
 public sealed record InboundControlMessage(
     string Type,
-    string Target,
-    string? Data = null,
-    string? TargetDeviceId = null,
+    string Target = "",
+    string Data = "",
     long LastSeenOffset = 0,
-    string? PartitionKey = null,
-    string? CallId = null,
+    string? TargetDeviceId = null,
     string? TargetUserId = null,
+    string? CallId = null,
     string? MediaKind = null,
-    string? Reason = null
+    string? Reason = null,
+    string? ActiveCallId = null,
+    string? ActiveMediaKind = null
+);
+
+public sealed record DeviceSummaryDto(
+    string ConnectionId,
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    string NodeId,
+    DateTimeOffset ConnectedAt
 );
 
 public sealed record OutboundControlMessage(
@@ -23,21 +34,14 @@ public sealed record OutboundControlMessage(
     string? DeviceId = null,
     string? Node = null,
     string? Data = null,
-    long Offset = 0,
+    long? Offset = null,
     DateTimeOffset? Ts = null,
-    IReadOnlyList<DeviceSummaryDto>? Devices = null,
+    DeviceSummaryDto[]? Devices = null,
     string? CallId = null,
     string? CallState = null,
-    string? MediaKind = null
-);
-
-public sealed record DeviceSummaryDto(
-    Guid ConnectionId,
-    string DeviceId,
-    string DeviceName,
-    string Platform,
-    string NodeId,
-    DateTimeOffset ConnectedAt
+    string? MediaKind = null,
+    string? ActiveCallId = null,
+    string? ActiveMediaKind = null
 );
 
 public sealed record BinaryFileMetadata(
@@ -47,7 +51,15 @@ public sealed record BinaryFileMetadata(
     string DeviceId,
     string FileName,
     long FileSize,
-    string MimeType
+    string MimeType = "application/octet-stream"
+);
+
+public sealed record BinaryRelayRedirectPayload(
+    string Reason,
+    long ReceivedBytes,
+    long MaxAllowedBytes,
+    string RedirectInitEndpoint,
+    string RedirectChunkEndpointTemplate
 );
 
 public sealed record InitResumableUploadRequest(
@@ -56,9 +68,9 @@ public sealed record InitResumableUploadRequest(
     string DeviceId,
     string FileName,
     long TotalSize,
-    string? ContentType = null,
-    int? PreferredChunkSize = null,
-    string? ExpectedFileSha256 = null
+    string ContentType = "application/octet-stream",
+    string? ExpectedFileSha256 = null,
+    int? PreferredChunkSize = null
 );
 
 public sealed record ResumableUploadStatusResponse(
@@ -78,38 +90,34 @@ public sealed record ResumableUploadStatusResponse(
 public sealed record FileLinkPayload(
     string FileName,
     long FileSize,
-    string Url,
+    string DownloadUrl,
     string StorageProvider,
     string? Sha256 = null
 );
 
-public sealed record BinaryRelayRedirectPayload(
-    string Reason,
-    long ReceivedBytes,
-    long MaxAllowedBytes,
-    string RedirectInitEndpoint,
-    string RedirectChunkEndpointTemplate
-);
-
-/// <summary>
-/// .NET 10 NativeAOT 및 고성능 직렬화를 위한 Source Generator 컨텍스트
-/// </summary>
+// [JsonSerializable(typeof(InboundControlMessage))]
+// [JsonSerializable(typeof(OutboundControlMessage))]
+// [JsonSerializable(typeof(BinaryFileMetadata))]
+// [JsonSerializable(typeof(BinaryRelayRedirectPayload))]
+// [JsonSerializable(typeof(InitResumableUploadRequest))]
+// [JsonSerializable(typeof(ResumableUploadStatusResponse))]
+// [JsonSerializable(typeof(FileLinkPayload))]
+// [JsonSerializable(typeof(IceServersResponse))]
+// [JsonSerializable(typeof(IceServerConfig))]
+// [JsonSerializable(typeof(DeviceSummaryDto[]))]
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     PropertyNameCaseInsensitive = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(InboundControlMessage))]
 [JsonSerializable(typeof(OutboundControlMessage))]
-[JsonSerializable(typeof(DeviceSummaryDto))]
 [JsonSerializable(typeof(BinaryFileMetadata))]
+[JsonSerializable(typeof(BinaryRelayRedirectPayload))]
 [JsonSerializable(typeof(InitResumableUploadRequest))]
 [JsonSerializable(typeof(ResumableUploadStatusResponse))]
 [JsonSerializable(typeof(FileLinkPayload))]
-[JsonSerializable(typeof(BinaryRelayRedirectPayload))]
 [JsonSerializable(typeof(IceServersResponse))]
 [JsonSerializable(typeof(IceServerConfig))]
-[JsonSerializable(typeof(UnifiedPlatform.Domain.Entities.WebRtcCallSession))]
-[JsonSerializable(typeof(UnifiedPlatform.Domain.Events.ClusterEnvelope))]
-public partial class PlatformJsonContext : JsonSerializerContext
-{
-}
+[JsonSerializable(typeof(DeviceSummaryDto[]))]
+[JsonSerializable(typeof(ClusterEnvelope))]
+public partial class PlatformJsonContext : JsonSerializerContext;
