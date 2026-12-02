@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>UnifiedPlatform (.NET 10) - Phase 4 WebRTC 화상 & 화면 공유 허브</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 980px; margin: 20px auto; padding: 0 12px; color: #222; }
+    .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+    #chatBox { border: 1px solid #ccc; height: 300px; overflow-y: auto; padding: 12px; background: #fafafa; border-radius: 6px; line-height: 1.5; }
+    #deviceBox { border: 1px solid #ccc; height: 300px; overflow-y: auto; padding: 12px; background: #f4f7fb; border-radius: 6px; font-size: 13px; }
+    .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+    input, select { padding: 8px; border: 1px solid #bbb; border-radius: 4px; }
+    button { padding: 8px 14px; cursor: pointer; background: #0b57d0; color: white; border: none; border-radius: 4px; font-weight: 500; }
+    button:disabled { background: #aaa; cursor: not-allowed; }
+    .btn-sm { padding: 4px 10px; font-size: 12px; }
+    .live { color: #0b57d0; }
+    .clip { color: #7c3aed; background: #f3e8ff; padding: 4px 8px; border-radius: 4px; margin: 4px 0; }
+    .sys { color: #555; font-size: 13px; }
+    .warn { color: #b45309; font-size: 13px; }
+    .dev-card { background: white; border: 1px solid #dce3ec; padding: 8px; border-radius: 4px; margin-bottom: 8px; }
+    .badge { display: inline-block; padding: 2px 8px; font-size: 12px; background: #e8f0fe; color: #0b57d0; border-radius: 12px; margin-left: 8px; }
+    .upload-panel, .webrtc-panel { border: 1px solid #d0d7de; background: #f8fafc; padding: 10px; border-radius: 6px; margin-top: 8px; }
+    .video-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+    .video-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+    video { width: 100%; max-height: 220px; background: #111; border-radius: 6px; object-fit: contain; }
+    #remoteVideo { cursor: zoom-in; }
+    progress { width: 100%; height: 14px; margin-top: 6px; }
+
+    /* 원격 스트림 확대 모달 뷰어 */
+    .zoom-modal {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(10, 12, 16, 0.94);
+      flex-direction: column;
+    }
+    .zoom-modal.open { display: flex; }
+    .zoom-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 16px;
+      background: #181b20;
+      color: #f1f5f9;
+      border-bottom: 1px solid #2d333b;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .zoom-stage {
+      flex: 1;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      cursor: grab;
+      user-select: none;
+    }
+    .zoom-stage:active { cursor: grabbing; }
+    #zoomedVideo {
+      max-width: 96vw;
+      max-height: calc(96vh - 56px);
+      width: auto;
+      height: auto;
+      background: #000;
+      transform-origin: center center;
+      transition: transform 0.06s ease-out;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <h2>UnifiedPlatform (.NET 10) <span id="nodeBadge" class="badge">확인 중...</span></h2>
+
+  <div class="row">
+    <input id="userInput" value="user-101" placeholder="사용자 ID" style="width: 140px;" />
+    <input id="deviceNameInput" placeholder="기기 이름" style="width: 150px;" />
+    <input id="roomInput" value="room-101" placeholder="토픽 / 방 ID" style="width: 120px;" />
+    <button id="btnConnect">다중 디바이스 접속</button>
+    <button id="btnResetOffset" style="background:#555;">오프셋 초기화</button>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div id="chatBox"></div>
+      <div class="row" style="margin-top: 10px;">
+        <input id="msgInput" placeholder="메시지 또는 코드 스니펫 입력..." style="flex: 1;" disabled />
+        <button id="btnSend" disabled>채팅 전송</button>
+        <button id="btnClipboard" disabled style="background:#7c3aed;">클립보드 동기화</button>
+      </div>
+
+      <div class="upload-panel">
+        <div class="row" style="margin-bottom: 4px;">
+          <input type="file" id="fileInput" disabled style="flex: 1;" />
+          <button id="btnSendFile" disabled style="background:#0d652d;">전송 / 이어올리기</button>
+          <button id="btnPauseUpload" disabled style="background:#b45309;">일시중지</button>
+        </div>
+        <div id="uploadStatusText" class="sys">5MB 이하: 바이너리 즉시 릴레이 | 5MB 초과: 4MB 청크 Resumable Upload (SHA-256 검증)</div>
+        <progress id="uploadProgress" value="0" max="100"></progress>
+      </div>
+
+      <div class="webrtc-panel">
+        <div class="row" style="margin-bottom: 4px;">
+          <input id="targetUserInput" placeholder="대상 사용자 ID(비우면 방 전체)" style="width: 180px;" />
+          <select id="mediaKindSelect">
+            <option value="ScreenShare">화면 공유 (ScreenShare)</option>
+            <option value="AudioVideo">카메라+마이크 (AudioVideo)</option>
+            <option value="Both">카메라+화면 공유 (Both)</option>
+          </select>
+          <button id="btnInviteCall" disabled style="background:#0f766e;">통화/공유 요청</button>
+          <button id="btnAcceptCall" disabled style="background:#15803d;">수락</button>
+          <button id="btnRejectCall" disabled style="background:#b91c1c;">거절</button>
+          <button id="btnHangupCall" disabled style="background:#374151;">종료</button>
+        </div>
+        <div id="callStatusText" class="sys">WebRTC 시그널링(0x03) 대기 중 — P2P 화상 및 화면 공유 지원</div>
+        <div class="video-grid">
+          <div>
+            <div class="video-header">
+              <span class="sys">로컬 스트림 (카메라 / 화면 공유)</span>
+            </div>
+            <video id="localVideo" autoplay muted playsinline></video>
+          </div>
+          <div>
+            <div class="video-header">
+              <span class="sys">원격 P2P 스트림 (더블클릭 확대)</span>
+              <div>
+                <button id="btnExpandRemote" class="btn-sm" style="background:#1d4ed8;">크게 보기</button>
+                <button id="btnFullscreenRemote" class="btn-sm" style="background:#334155;">전체 화면</button>
+              </div>
+            </div>
+            <video id="remoteVideo" autoplay playsinline title="더블클릭하면 크게 확대됩니다"></video>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <h4 style="margin-top:0;">내 활성 디바이스 목록</h4>
+      <div id="deviceBox"><div class="sys">접속하면 동일 계정의 모든 기기가 표시됩니다.</div></div>
+    </div>
+  </div>
+
+  <!-- 원격 화면 확대 모달 뷰어 -->
+  <div id="zoomModal" class="zoom-modal">
+    <div class="zoom-toolbar">
+      <div>
+        <b>원격 화면 확대 뷰어</b>
+        <span id="zoomLevelBadge" class="badge" style="background:#1e293b; color:#93c5fd;">100%</span>
+        <span style="font-size:12px; color:#94a3b8; margin-left:8px;">마우스 휠: 확대/축소 | 드래그: 화면 이동 | ESC: 닫기</span>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button id="btnZoomOut" class="btn-sm" style="background:#334155;">- 축소</button>
+        <button id="btnZoomReset" class="btn-sm" style="background:#334155;">100% 초기화</button>
+        <button id="btnZoomIn" class="btn-sm" style="background:#334155;">+ 확대</button>
+        <button id="btnModalFullscreen" class="btn-sm" style="background:#0f766e;">모니터 전체 화면</button>
+        <button id="btnCloseZoom" class="btn-sm" style="background:#dc2626;">닫기 (ESC)</button>
+      </div>
+    </div>
+    <div id="zoomStage" class="zoom-stage">
+      <video id="zoomedVideo" autoplay playsinline></video>
+    </div>
+  </div>
+
+  <script>
+    const chatBox = document.getElementById("chatBox");
+    const deviceBox = document.getElementById("deviceBox");
+    const userInput = document.getElementById("userInput");
+    const deviceNameInput = document.getElementById("deviceNameInput");
+    const roomInput = document.getElementById("roomInput");
+    const msgInput = document.getElementById("msgInput");
+    const btnConnect = document.getElementById("btnConnect");
+    const btnResetOffset = document.getElementById("btnResetOffset");
+    const btnSend = document.getElementById("btnSend");
+    const btnClipboard = document.getElementById("btnClipboard");
+    const fileInput = document.getElementById("fileInput");
+    const btnSendFile = document.getElementById("btnSendFile");
+    const btnPauseUpload = document.getElementById("btnPauseUpload");
+    const uploadStatusText = document.getElementById("uploadStatusText");
+    const uploadProgress = document.getElementById("uploadProgress");
+    const targetUserInput = document.getElementById("targetUserInput");
+    const mediaKindSelect = document.getElementById("mediaKindSelect");
+    const btnInviteCall = document.getElementById("btnInviteCall");
+    const btnAcceptCall = document.getElementById("btnAcceptCall");
+    const btnRejectCall = document.getElementById("btnRejectCall");
+    const btnHangupCall = document.getElementById("btnHangupCall");
+    const callStatusText = document.getElementById("callStatusText");
+    const localVideo = document.getElementById("localVideo");
+    const remoteVideo = document.getElementById("remoteVideo");
+    const nodeBadge = document.getElementById("nodeBadge");
+
+    // 확대 뷰어 요소
+    const btnExpandRemote = document.getElementById("btnExpandRemote");
+    const btnFullscreenRemote = document.getElementById("btnFullscreenRemote");
+    const zoomModal = document.getElementById("zoomModal");
+    const zoomStage = document.getElementById("zoomStage");
+    const zoomedVideo = document.getElementById("zoomedVideo");
+    const zoomLevelBadge = document.getElementById("zoomLevelBadge");
+    const btnZoomIn = document.getElementById("btnZoomIn");
+    const btnZoomOut = document.getElementById("btnZoomOut");
+    const btnZoomReset = document.getElementById("btnZoomReset");
+    const btnModalFullscreen = document.getElementById("btnModalFullscreen");
+    const btnCloseZoom = document.getElementById("btnCloseZoom");
+
+    let zoomScale = 1.0;
+    let panX = 0;
+    let panY = 0;
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+
+    function applyZoomTransform() {
+      zoomedVideo.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomScale})`;
+      zoomLevelBadge.textContent = `${Math.round(zoomScale * 100)}%`;
+    }
+
+    function resetZoom() {
+      zoomScale = 1.0;
+      panX = 0;
+      panY = 0;
+      applyZoomTransform();
+    }
+
+    function openZoomModal() {
+      if (!remoteVideo.srcObject) {
+        alert("아직 수신 중인 원격 화면 스트림이 없습니다.");
+        return;
+      }
+      zoomedVideo.srcObject = remoteVideo.srcObject;
+      resetZoom();
+      zoomModal.classList.add("open");
+    }
+
+    function closeZoomModal() {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      zoomModal.classList.remove("open");
+      zoomedVideo.srcObject = null;
+      resetZoom();
+    }
+
+    btnExpandRemote.onclick = openZoomModal;
+    remoteVideo.ondblclick = openZoomModal;
+    btnCloseZoom.onclick = closeZoomModal;
+
+    btnFullscreenRemote.onclick = () => {
+      if (!remoteVideo.srcObject) return;
+      if (remoteVideo.requestFullscreen) remoteVideo.requestFullscreen();
+    };
+
+    btnModalFullscreen.onclick = () => {
+      if (!document.fullscreenElement) {
+        zoomModal.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen().catch(() => {});
+      }
+    };
+
+    btnZoomIn.onclick = () => {
+      zoomScale = Math.min(4.0, +(zoomScale + 0.25).toFixed(2));
+      applyZoomTransform();
+    };
+    btnZoomOut.onclick = () => {
+      zoomScale = Math.max(1.0, +(zoomScale - 0.25).toFixed(2));
+      if (zoomScale === 1.0) { panX = 0; panY = 0; }
+      applyZoomTransform();
+    };
+    btnZoomReset.onclick = resetZoom;
+
+    zoomStage.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.2 : -0.2;
+      zoomScale = Math.min(4.0, Math.max(1.0, +(zoomScale + delta).toFixed(2)));
+      if (zoomScale === 1.0) { panX = 0; panY = 0; }
+      applyZoomTransform();
+    }, { passive: false });
+
+    zoomStage.addEventListener("mousedown", (e) => {
+      if (zoomScale <= 1.0) return;
+      isDragging = true;
+      dragStartX = e.clientX - panX;
+      dragStartY = e.clientY - panY;
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!isDragging) return;
+      panX = e.clientX - dragStartX;
+      panY = e.clientY - dragStartY;
+      applyZoomTransform();
+    });
+    window.addEventListener("mouseup", () => { isDragging = false; });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && zoomModal.classList.contains("open")) {
+        closeZoomModal();
+      }
+    });
+
+    let deviceId = sessionStorage.getItem("urdep_deviceId");
+    if (!deviceId) {
+      deviceId = "dev-" + Math.random().toString(36).substring(2, 8);
+      sessionStorage.setItem("urdep_deviceId", deviceId);
+    }
+    deviceNameInput.value = navigator.platform || "WebClient";
+
+    fetch("/health").then(r => r.json()).then(h => {
+      nodeBadge.textContent = `Node: ${h.nodeId} | DB: ${h.persistence} | BP: ${h.backplane} | Storage: ${h.storage}`;
+    }).catch(() => {});
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024;
+    let ws = null;
+    let uploadPaused = false;
+
+    // WebRTC 상태 변수
+    let pc = null;
+    let localStream = null;
+    let activeCallId = null;
+    let pendingIncomingCall = null;
+    let pendingOfferPkt = null;
+    let pendingIceCandidates = [];
+    let remotePeerUser = null;
+    let remotePeerDevice = null;
+
+    const getOffsetKey = (room) => `urdep_offset_${deviceId}_${room}`;
+    let lastSeenOffset = Number(sessionStorage.getItem(getOffsetKey(roomInput.value.trim())) || "0");
+
+    const appendLog = (html, cls = "sys") => {
+      const div = document.createElement("div");
+      div.className = cls;
+      div.innerHTML = html;
+      chatBox.appendChild(div);
+      chatBox.scrollTop = chatBox.scrollHeight;
+    };
+
+    async function sha256Hex(arrayBuffer) {
+      const digest = await crypto.subtle.digest("SHA-256", arrayBuffer);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    function sendFrame(channelByte, payloadBytes) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const frame = new Uint8Array(1 + payloadBytes.byteLength);
+      frame[0] = channelByte;
+      frame.set(payloadBytes, 1);
+      ws.send(frame);
+    }
+
+    function sendControlJson(obj) {
+      sendFrame(0x01, encoder.encode(JSON.stringify(obj)));
+    }
+
+    function sendSignalJson(obj) {
+      sendFrame(0x03, encoder.encode(JSON.stringify(obj)));
+    }
+
+    async function fetchIceConfig() {
+      const uid = encodeURIComponent(userInput.value.trim() || "user-101");
+      try {
+        const resp = await fetch(`/api/webrtc/ice-servers?userId=${uid}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          return { iceServers: data.iceServers || [{ urls: ["stun:stun.l.google.com:19302"] }] };
+        }
+      } catch {}
+      return { iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }] };
+    }
+
+    async function acquireLocalMedia(kind) {
+      if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+      }
+      if (kind === "ScreenShare") {
+        localStream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 60 } },
+          audio: false
+        });
+        const vTrack = localStream.getVideoTracks()[0];
+        if (vTrack && "contentHint" in vTrack) {
+          vTrack.contentHint = "detail"; // 터미널/코드 텍스트 선명도 우선
+        }
+      } else if (kind === "Both") {
+        const cam = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        const scr = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        const vTrack = scr.getVideoTracks()[0];
+        if (vTrack && "contentHint" in vTrack) {
+          vTrack.contentHint = "detail";
+        }
+        localStream = new MediaStream([...cam.getTracks(), ...scr.getTracks()]);
+      } else {
+        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      }
+      localVideo.srcObject = localStream;
+      return localStream;
+    }
+
+    async function createPeerConnection(callId, targetUserId, targetDeviceId, attachLocalTracks) {
+      if (pc) {
+        try { pc.close(); } catch {}
+      }
+      const rtcConfig = await fetchIceConfig();
+      pc = new RTCPeerConnection(rtcConfig);
+      remotePeerUser = targetUserId || null;
+      remotePeerDevice = targetDeviceId || null;
+
+      if (attachLocalTracks && localStream) {
+        for (const track of localStream.getTracks()) {
+          pc.addTrack(track, localStream);
+        }
+      }
+
+      pc.ontrack = (ev) => {
+        if (ev.streams && ev.streams[0]) {
+          remoteVideo.srcObject = ev.streams[0];
+        } else {
+          if (!remoteVideo.srcObject) {
+            remoteVideo.srcObject = new MediaStream();
+          }
+          remoteVideo.srcObject.addTrack(ev.track);
+        }
+        if (zoomModal.classList.contains("open")) {
+          zoomedVideo.srcObject = remoteVideo.srcObject;
+        }
+        callStatusText.textContent = `[P2P 스트림 수신 중] CallId=${callId}`;
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (!pc) return;
+        callStatusText.textContent = `[WebRTC ICE: ${pc.iceConnectionState}] CallId=${callId}`;
+      };
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          sendSignalJson({
+            type: "ICE_CANDIDATE",
+            target: roomInput.value.trim() || "room-101",
+            targetUserId: remotePeerUser,
+            targetDeviceId: remotePeerDevice,
+            callId,
+            data: JSON.stringify(ev.candidate)
+          });
+        }
+      };
+
+      return pc;
+    }
+
+    async function flushPendingIceCandidates() {
+      if (!pc || !pc.remoteDescription) return;
+      while (pendingIceCandidates.length > 0) {
+        const cand = pendingIceCandidates.shift();
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } catch (e) {
+          console.warn("ICE candidate 추가 실패:", e);
+        }
+      }
+    }
+
+    function cleanupCall(reasonText) {
+      if (zoomModal.classList.contains("open")) {
+        closeZoomModal();
+      }
+      if (pc) {
+        try { pc.close(); } catch {}
+        pc = null;
+      }
+      if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+      }
+      localVideo.srcObject = null;
+      remoteVideo.srcObject = null;
+      activeCallId = null;
+      pendingIncomingCall = null;
+      pendingOfferPkt = null;
+      pendingIceCandidates = [];
+      remotePeerUser = null;
+      remotePeerDevice = null;
+      btnAcceptCall.disabled = true;
+      btnRejectCall.disabled = true;
+      btnHangupCall.disabled = true;
+      callStatusText.textContent = reasonText || "통화 종료됨";
+    }
+
+    btnInviteCall.onclick = async () => {
+      const roomId = roomInput.value.trim() || "room-101";
+      const targetUser = targetUserInput.value.trim() || null;
+      const kind = mediaKindSelect.value;
+      activeCallId = "call-" + Math.random().toString(36).substring(2, 10);
+      pendingIceCandidates = [];
+
+      try {
+        await acquireLocalMedia(kind);
+        btnHangupCall.disabled = false;
+        callStatusText.textContent = `[호출 및 SDP Offer 전송 중] CallId=${activeCallId} (${kind})`;
+
+        sendSignalJson({
+          type: "CALL_INVITE",
+          target: roomId,
+          targetUserId: targetUser,
+          callId: activeCallId,
+          mediaKind: kind
+        });
+
+        const peer = await createPeerConnection(activeCallId, targetUser, null, true);
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+
+        sendSignalJson({
+          type: "OFFER",
+          target: roomId,
+          targetUserId: targetUser,
+          callId: activeCallId,
+          mediaKind: kind,
+          data: JSON.stringify(offer)
+        });
+      } catch (err) {
+        appendLog(`[미디어/호출 오류] ${err.message}`, "warn");
+      }
+    };
+
+    btnAcceptCall.onclick = async () => {
+      const basePkt = pendingOfferPkt || pendingIncomingCall;
+      if (!basePkt) return;
+
+      activeCallId = basePkt.callId;
+      btnAcceptCall.disabled = true;
+      btnRejectCall.disabled = true;
+      btnHangupCall.disabled = false;
+
+      try {
+        const kind = basePkt.mediaKind || "ScreenShare";
+        if (kind === "AudioVideo" || kind === "Both") {
+          try {
+            await acquireLocalMedia("AudioVideo");
+          } catch {}
+        }
+
+        const roomId = basePkt.room || (roomInput.value.trim() || "room-101");
+        sendSignalJson({
+          type: "CALL_ACCEPT",
+          target: roomId,
+          targetUserId: basePkt.from,
+          targetDeviceId: basePkt.deviceId,
+          callId: activeCallId,
+          mediaKind: kind
+        });
+
+        const peer = await createPeerConnection(activeCallId, basePkt.from, basePkt.deviceId, Boolean(localStream));
+
+        if (pendingOfferPkt && pendingOfferPkt.data) {
+          await peer.setRemoteDescription(new RTCSessionDescription(JSON.parse(pendingOfferPkt.data)));
+          await flushPendingIceCandidates();
+
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+
+          sendSignalJson({
+            type: "ANSWER",
+            target: roomId,
+            targetUserId: basePkt.from,
+            targetDeviceId: basePkt.deviceId,
+            callId: activeCallId,
+            data: JSON.stringify(answer)
+          });
+        }
+
+        callStatusText.textContent = `[P2P 연결 수락 완료] CallId=${activeCallId} ↔ ${basePkt.from}`;
+      } catch (err) {
+        appendLog(`[통화 수락 오류] ${err.message}`, "warn");
+      }
+    };
+
+    btnRejectCall.onclick = () => {
+      const pkt = pendingOfferPkt || pendingIncomingCall;
+      if (!pkt) return;
+      sendSignalJson({
+        type: "CALL_REJECT",
+        target: pkt.room || (roomInput.value.trim() || "room-101"),
+        targetUserId: pkt.from,
+        targetDeviceId: pkt.deviceId,
+        callId: pkt.callId,
+        reason: "USER_REJECTED"
+      });
+      cleanupCall("통화/화면 공유를 거절했습니다.");
+    };
+
+    btnHangupCall.onclick = () => {
+      const cid = activeCallId || pendingOfferPkt?.callId || pendingIncomingCall?.callId;
+      const targetUser = remotePeerUser || pendingOfferPkt?.from || pendingIncomingCall?.from || (targetUserInput.value.trim() || null);
+      sendSignalJson({
+        type: "CALL_HANGUP",
+        target: roomInput.value.trim() || "room-101",
+        targetUserId: targetUser,
+        callId: cid,
+        reason: "HANGUP"
+      });
+      cleanupCall("통화/화면 공유를 종료했습니다.");
+    };
+
+    function renderDevices(devices) {
+      deviceBox.innerHTML = "";
+      for (const d of devices) {
+        const isMe = d.deviceId === deviceId ? " <b>(현재 기기)</b>" : "";
+        const card = document.createElement("div");
+        card.className = "dev-card";
+        card.innerHTML = `<div><b>${d.deviceName}</b>${isMe}</div>
+          <div style="color:#666;">ID: ${d.deviceId} | Node: ${d.nodeId}</div>`;
+        deviceBox.appendChild(card);
+      }
+    }
+
+    btnResetOffset.onclick = () => {
+      const roomId = roomInput.value.trim() || "room-101";
+      lastSeenOffset = 0;
+      sessionStorage.removeItem(getOffsetKey(roomId));
+      appendLog(`[오프셋 초기화] 다음 접속 시 처음(Offset 0)부터 전체 이력을 복구합니다.`);
+    };
+
+    btnConnect.onclick = () => {
+      if (ws) { try { ws.close(); } catch {} }
+      const userId = userInput.value.trim() || "user-101";
+      const devName = deviceNameInput.value.trim() || "Browser";
+      const roomId = roomInput.value.trim() || "room-101";
+      lastSeenOffset = Number(sessionStorage.getItem(getOffsetKey(roomId)) || "0");
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws/unified?userId=${encodeURIComponent(userId)}&deviceId=${deviceId}&deviceName=${encodeURIComponent(devName)}`);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        appendLog(`[연결 완료] User: <b>${userId}</b> | Device: <b>${devName} (${deviceId})</b> | 기준 오프셋: ${lastSeenOffset}`);
+        sendControlJson({ type: "SUBSCRIBE", target: roomId, lastSeenOffset: lastSeenOffset });
+        msgInput.disabled = btnSend.disabled = btnClipboard.disabled = fileInput.disabled = btnSendFile.disabled = btnInviteCall.disabled = false;
+      };
+
+      ws.onmessage = async (ev) => {
+        const bytes = new Uint8Array(ev.data);
+        const ch = bytes[0];
+        const payload = bytes.subarray(1);
+        const roomId = roomInput.value.trim() || "room-101";
+        const currentUser = userInput.value.trim() || "user-101";
+
+        if (ch === 0x01) {
+          const pkt = JSON.parse(decoder.decode(payload));
+          if (pkt.offset && pkt.offset > lastSeenOffset) {
+            lastSeenOffset = pkt.offset;
+            sessionStorage.setItem(getOffsetKey(roomId), String(lastSeenOffset));
+            sendControlJson({ type: "ACK_OFFSET", target: roomId, lastSeenOffset: lastSeenOffset });
+          }
+
+          if (pkt.type === "DEVICE_LIST" && pkt.devices) {
+            renderDevices(pkt.devices);
+          } else if (pkt.type === "CHAT") {
+            appendLog(`[#${pkt.offset} @${pkt.node}] <b>${pkt.from}</b> (${pkt.deviceId}): ${pkt.data}`, "live");
+          } else if (pkt.type === "CLIPBOARD") {
+            appendLog(`[클립보드 #${pkt.offset} @${pkt.node}] (${pkt.deviceId}): <code>${pkt.data}</code>`, "clip");
+          } else if (pkt.type === "FILE_LINK") {
+            const info = JSON.parse(pkt.data);
+            const providerTag = info.storageProvider ? ` [${info.storageProvider}]` : "";
+            const shaTag = info.sha256 ? ` (SHA-256: ${info.sha256.substring(0, 12)}...)` : "";
+            appendLog(`[대용량 파일${providerTag} #${pkt.offset} @${pkt.node}] <b>${pkt.from}</b>: <a href="${info.url}" download="${info.fileName}">${info.fileName}</a> (${(info.fileSize/1024/1024).toFixed(2)} MB)${shaTag}`, "live");
+          } else if (pkt.type === "BINARY_RELAY_REDIRECT") {
+            const redir = JSON.parse(pkt.data);
+            appendLog(`[바이너리 릴레이 차단] ${redir.reason} → ${redir.redirectInitEndpoint}`, "warn");
+          }
+        } else if (ch === 0x02) {
+          const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+          const metaLen = view.getUint32(0, false);
+          const meta = JSON.parse(decoder.decode(payload.subarray(4, 4 + metaLen)));
+          const blob = new Blob([payload.subarray(4 + metaLen)], { type: meta.mimeType });
+          const url = URL.createObjectURL(blob);
+          appendLog(`[소용량 즉시 파일] <b>${meta.from}</b> (${meta.deviceId}): <a href="${url}" download="${meta.fileName}">${meta.fileName}</a>`, "live");
+        } else if (ch === 0x03) {
+          const pkt = JSON.parse(decoder.decode(payload));
+          if (pkt.from === currentUser && pkt.deviceId === deviceId) return;
+
+          if (pkt.type === "CALL_INVITE") {
+            pendingIncomingCall = pkt;
+            btnAcceptCall.disabled = false;
+            btnRejectCall.disabled = false;
+            callStatusText.textContent = `[수신 요청] ${pkt.from} (${pkt.deviceId}) 님의 ${pkt.mediaKind} 요청 — '수락'을 누르세요`;
+            appendLog(`[WebRTC 수신] <b>${pkt.from}</b> (${pkt.deviceId}) 님의 ${pkt.mediaKind} 요청 (CallId=${pkt.callId})`, "live");
+          } else if (pkt.type === "OFFER" && pkt.data) {
+            pendingOfferPkt = pkt;
+            btnAcceptCall.disabled = false;
+            btnRejectCall.disabled = false;
+            if (!pendingIncomingCall) {
+              callStatusText.textContent = `[수신 Offer] ${pkt.from} (${pkt.deviceId}) 님의 연결 요청 — '수락'을 누르세요`;
+            }
+          } else if (pkt.type === "CALL_ACCEPT") {
+            remotePeerUser = pkt.from;
+            remotePeerDevice = pkt.deviceId;
+            callStatusText.textContent = `[상대방 수락] ${pkt.from} (${pkt.deviceId}) — P2P 미디어 협상 중`;
+          } else if (pkt.type === "ANSWER" && pkt.data && pc) {
+            remotePeerUser = pkt.from;
+            remotePeerDevice = pkt.deviceId;
+            await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(pkt.data)));
+            await flushPendingIceCandidates();
+            callStatusText.textContent = `[P2P 화면/화상 연결됨] CallId=${pkt.callId} ↔ ${pkt.from}`;
+          } else if (pkt.type === "ICE_CANDIDATE" && pkt.data) {
+            const cand = JSON.parse(pkt.data);
+            if (pc && pc.remoteDescription) {
+              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            } else {
+              pendingIceCandidates.push(cand);
+            }
+          } else if (pkt.type === "CALL_REJECT" || pkt.type === "CALL_HANGUP") {
+            cleanupCall(`상대방(${pkt.from})이 ${pkt.type} 처리했습니다.`);
+          }
+        }
+      };
+
+      ws.onclose = () => appendLog("[연결 종료] 재접속 시 커밋된 오프셋 이후 누락 메시지를 자동 동기화합니다.");
+    };
+
+    btnSend.onclick = () => {
+      const text = msgInput.value.trim();
+      if (!text) return;
+      sendControlJson({ type: "CHAT", target: roomInput.value.trim() || "room-101", data: text });
+      msgInput.value = "";
+    };
+    msgInput.onkeydown = (e) => { if (e.key === "Enter") btnSend.click(); };
+
+    btnClipboard.onclick = async () => {
+      try {
+        const clipText = await navigator.clipboard.readText();
+        if (!clipText) return alert("클립보드가 비어 있습니다.");
+        sendControlJson({ type: "CLIPBOARD", target: roomInput.value.trim() || "room-101", data: clipText });
+      } catch {
+        const fallback = msgInput.value.trim();
+        if (fallback) sendControlJson({ type: "CLIPBOARD", target: roomInput.value.trim() || "room-101", data: fallback });
+      }
+    };
+
+    btnPauseUpload.onclick = () => {
+      uploadPaused = true;
+      btnPauseUpload.disabled = true;
+      uploadStatusText.textContent = "일시중지됨 — 동일한 파일을 선택해 '전송 / 이어올리기'를 누르면 중단된 오프셋부터 재개합니다.";
+    };
+
+    btnSendFile.onclick = async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      const roomId = roomInput.value.trim() || "room-101";
+      const userId = userInput.value.trim() || "user-101";
+
+      if (file.size <= LARGE_FILE_THRESHOLD) {
+        const metaBytes = encoder.encode(JSON.stringify({
+          type: "FILE", roomId, from: userId, deviceId, fileName: file.name, fileSize: file.size, mimeType: file.type || "application/octet-stream"
+        }));
+        const fileBytes = new Uint8Array(await file.arrayBuffer());
+        const body = new Uint8Array(4 + metaBytes.byteLength + fileBytes.byteLength);
+        new DataView(body.buffer).setUint32(0, metaBytes.byteLength, false);
+        body.set(metaBytes, 4);
+        body.set(fileBytes, 4 + metaBytes.byteLength);
+        sendFrame(0x02, body);
+        fileInput.value = "";
+        return;
+      }
+
+      uploadPaused = false;
+      btnPauseUpload.disabled = false;
+      btnSendFile.disabled = true;
+
+      try {
+        const resumeCacheKey = `urdep_upload_${roomId}_${file.name}_${file.size}_${file.lastModified}`;
+        let uploadId = localStorage.getItem(resumeCacheKey);
+        let session = null;
+
+        if (uploadId) {
+          const checkResp = await fetch(`/api/files/resumable/${encodeURIComponent(uploadId)}`);
+          if (checkResp.ok) {
+            session = await checkResp.json();
+          }
+        }
+
+        if (!session) {
+          const initResp = await fetch("/api/files/resumable/init", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              roomId,
+              userId,
+              deviceId,
+              fileName: file.name,
+              totalSize: file.size,
+              contentType: file.type || "application/octet-stream"
+            })
+          });
+          session = await initResp.json();
+          localStorage.setItem(resumeCacheKey, session.uploadId);
+        }
+
+        let offset = session.uploadedBytes;
+        const chunkSize = session.chunkSize;
+        uploadProgress.max = file.size;
+        uploadProgress.value = offset;
+
+        while (offset < file.size) {
+          if (uploadPaused) return;
+
+          const end = Math.min(offset + chunkSize, file.size);
+          const slice = file.slice(offset, end);
+          const sliceBuf = await slice.arrayBuffer();
+          const chunkHash = await sha256Hex(sliceBuf);
+
+          const patchResp = await fetch(`/api/files/resumable/${encodeURIComponent(session.uploadId)}/chunk`, {
+            method: "PATCH",
+            headers: {
+              "Upload-Offset": String(offset),
+              "X-Chunk-Sha256": chunkHash,
+              "Content-Type": "application/octet-stream"
+            },
+            body: sliceBuf
+          });
+
+          if (!patchResp.ok) {
+            throw new Error(`청크 업로드 실패 (HTTP ${patchResp.status})`);
+          }
+
+          session = await patchResp.json();
+          offset = session.uploadedBytes;
+          uploadProgress.value = offset;
+
+          const pct = ((offset / file.size) * 100).toFixed(1);
+          uploadStatusText.textContent = `[${session.storageProvider}] 업로드 진행률: ${pct}% (${(offset/1024/1024).toFixed(2)} / ${(file.size/1024/1024).toFixed(2)} MB) | SHA-256 검증됨`;
+        }
+
+        localStorage.removeItem(resumeCacheKey);
+        uploadStatusText.textContent = `[${session.storageProvider}] 업로드 및 SHA-256 검증 완료: ${file.name}`;
+        fileInput.value = "";
+      } catch (err) {
+        uploadStatusText.textContent = `오류: ${err.message} (다시 누르면 이어올립니다)`;
+      } finally {
+        btnPauseUpload.disabled = true;
+        btnSendFile.disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>

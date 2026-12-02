@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>UnifiedPlatform.Storage.Local</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\01.Core\UnifiedPlatform.Application\UnifiedPlatform.Application.csproj" />
+  </ItemGroup>
+</Project>

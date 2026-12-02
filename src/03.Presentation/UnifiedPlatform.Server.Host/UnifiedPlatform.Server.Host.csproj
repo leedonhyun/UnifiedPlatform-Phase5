@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <RootNamespace>UnifiedPlatform.Server.Host</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\01.Core\UnifiedPlatform.Application\UnifiedPlatform.Application.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Persistence.InMemory\UnifiedPlatform.Persistence.InMemory.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Persistence.Postgres\UnifiedPlatform.Persistence.Postgres.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Backplane.InMemory\UnifiedPlatform.Backplane.InMemory.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Backplane.Nats\UnifiedPlatform.Backplane.Nats.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Backplane.Redis\UnifiedPlatform.Backplane.Redis.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Storage.Local\UnifiedPlatform.Storage.Local.csproj" />
+    <ProjectReference Include="..\..\02.Infrastructure\UnifiedPlatform.Storage.S3\UnifiedPlatform.Storage.S3.csproj" />
+    <ProjectReference Include="..\UnifiedPlatform.Transport.WebSocket\UnifiedPlatform.Transport.WebSocket.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>UnifiedPlatform.Transport.WebSocket</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Nerdbank.Streams" Version="2.11.79" />
+    <ProjectReference Include="..\..\01.Core\UnifiedPlatform.Application\UnifiedPlatform.Application.csproj" />
+  </ItemGroup>
+</Project>

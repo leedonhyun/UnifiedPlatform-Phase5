@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>UnifiedPlatform.Application</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\UnifiedPlatform.Domain\UnifiedPlatform.Domain.csproj" />
+  </ItemGroup>
+</Project>

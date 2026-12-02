@@ -1,0 +1,19 @@
+<Solution>
+  <Folder Name="/01.Core/">
+    <Project Path="src/01.Core/UnifiedPlatform.Domain/UnifiedPlatform.Domain.csproj" />
+    <Project Path="src/01.Core/UnifiedPlatform.Application/UnifiedPlatform.Application.csproj" />
+  </Folder>
+  <Folder Name="/02.Infrastructure/">
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Persistence.InMemory/UnifiedPlatform.Persistence.InMemory.csproj" />
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Persistence.Postgres/UnifiedPlatform.Persistence.Postgres.csproj" />
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Backplane.InMemory/UnifiedPlatform.Backplane.InMemory.csproj" />
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Backplane.Nats/UnifiedPlatform.Backplane.Nats.csproj" />
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Backplane.Redis/UnifiedPlatform.Backplane.Redis.csproj" />
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Storage.Local/UnifiedPlatform.Storage.Local.csproj" />
+    <Project Path="src/02.Infrastructure/UnifiedPlatform.Storage.S3/UnifiedPlatform.Storage.S3.csproj" />
+  </Folder>
+  <Folder Name="/03.Presentation/">
+    <Project Path="src/03.Presentation/UnifiedPlatform.Transport.WebSocket/UnifiedPlatform.Transport.WebSocket.csproj" />
+    <Project Path="src/03.Presentation/UnifiedPlatform.Server.Host/UnifiedPlatform.Server.Host.csproj" />
+  </Folder>
+</Solution>
