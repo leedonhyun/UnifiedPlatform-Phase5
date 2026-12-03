@@ -183,27 +183,16 @@ public sealed class UnifiedMessageRouter
             case "TYPING_STOP":
                 {
                     if (string.IsNullOrWhiteSpace(msg.Target)) break;
+                    var normalizedType = msg.Type.ToUpperInvariant();
                     var outMsg = new OutboundControlMessage(
-                        Type: msg.Type.ToUpperInvariant(),
+                        Type: normalizedType,
                         Room: msg.Target,
                         From: session.UserId,
                         DeviceId: session.DeviceId,
                         Node: _nodeId,
                         Ts: DateTimeOffset.UtcNow
                     );
-                    var stopTypingMsg = new OutboundControlMessage(
-                        Type: "TYPING_STOP",
-                        Room: msg.Target,
-                        From: session.UserId,
-                        DeviceId: session.DeviceId,
-                        Node: _nodeId,
-                        Ts: DateTimeOffset.UtcNow
-                    );
-                    var stopTypingJson = JsonSerializer.Serialize(stopTypingMsg, PlatformJsonContext.Default.OutboundControlMessage);
-                    await _backplane.PublishAsync(
-                        new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, msg.Target, JsonPayload: stopTypingJson),
-                        ct);
-
+                
                     var rawJson = JsonSerializer.Serialize(outMsg, PlatformJsonContext.Default.OutboundControlMessage);
                     await _backplane.PublishAsync(
                         new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, msg.Target, JsonPayload: rawJson),
