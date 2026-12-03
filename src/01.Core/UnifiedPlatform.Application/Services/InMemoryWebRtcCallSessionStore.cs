@@ -29,4 +29,17 @@ public sealed class InMemoryWebRtcCallSessionStore : IWebRtcCallSessionStore
 
         return ValueTask.FromResult<IReadOnlyList<WebRtcCallSession>>(list);
     }
+
+    public ValueTask<WebRtcCallSession?> GetActiveByRoomAsync(string roomId, CancellationToken ct = default)
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddHours(-6);
+        var active = _sessions.Values
+            .Where(s => string.Equals(s.RoomId, roomId, StringComparison.OrdinalIgnoreCase)
+                        && (s.State == WebRtcCallState.Ringing || s.State == WebRtcCallState.Connected)
+                        && s.UpdatedAt >= cutoff)
+            .OrderByDescending(s => s.UpdatedAt)
+            .FirstOrDefault();
+
+        return ValueTask.FromResult(active);
+    }
 }

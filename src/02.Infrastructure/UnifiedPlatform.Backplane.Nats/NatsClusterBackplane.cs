@@ -17,6 +17,7 @@ public sealed class NatsClusterBackplane : IClusterBackplane, IAsyncDisposable
     private readonly NatsClient _client;
     private readonly ILogger<NatsClusterBackplane> _logger;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _dispatchGate = new(256, 256);
     private Func<ClusterEnvelope, CancellationToken, ValueTask>? _localDispatcher;
     private Task? _subscriptionLoop;
 
@@ -50,17 +51,47 @@ public sealed class NatsClusterBackplane : IClusterBackplane, IAsyncDisposable
             {
                 if (msg.Data is null || _localDispatcher is null) continue;
 
-                var envelope = JsonSerializer.Deserialize(msg.Data, PlatformJsonContext.Default.ClusterEnvelope);
-                if (envelope is not null)
+                ClusterEnvelope? envelope;
+                try
                 {
-                    await _localDispatcher(envelope, ct);
+                    envelope = JsonSerializer.Deserialize(msg.Data, PlatformJsonContext.Default.ClusterEnvelope);
                 }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "NATS 백플레인 메시지 역직렬화 오류");
+                    continue;
+                }
+
+                if (envelope is null) continue;
+
+                await _dispatchGate.WaitAsync(ct);
+                _ = DispatchEnvelopeIsolatedAsync(envelope, ct);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
             _logger.LogError(ex, "NATS 백플레인 구독 루프 오류");
+        }
+    }
+
+    private async Task DispatchEnvelopeIsolatedAsync(ClusterEnvelope envelope, CancellationToken ct)
+    {
+        try
+        {
+            if (_localDispatcher is not null)
+            {
+                await _localDispatcher(envelope, ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "NATS 백플레인 로컬 디스패치 오류 (Kind={Kind}, Target={Target})", envelope.Kind, envelope.TargetKey);
+        }
+        finally
+        {
+            _dispatchGate.Release();
         }
     }
 
@@ -75,6 +106,7 @@ public sealed class NatsClusterBackplane : IClusterBackplane, IAsyncDisposable
             try { await _subscriptionLoop; } catch { }
         }
         await _client.DisposeAsync();
+        _dispatchGate.Dispose();
         _cts.Dispose();
     }
 }

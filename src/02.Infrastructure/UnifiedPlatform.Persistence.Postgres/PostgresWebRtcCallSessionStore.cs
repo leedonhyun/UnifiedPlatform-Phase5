@@ -127,6 +127,32 @@ public sealed class PostgresWebRtcCallSessionStore : IWebRtcCallSessionStore, IA
         return list;
     }
 
+    public async ValueTask<WebRtcCallSession?> GetActiveByRoomAsync(string roomId, CancellationToken ct = default)
+    {
+        const string sql = @"
+            SELECT call_id, room_id, caller_user_id, caller_device_id,
+                   target_user_id, target_device_id, media_kind, state,
+                   created_at, updated_at, end_reason
+            FROM webrtc_call_sessions
+            WHERE LOWER(room_id) = LOWER(@room_id)
+              AND state IN (@ringing, @connected)
+              AND updated_at >= @cutoff
+            ORDER BY updated_at DESC
+            LIMIT 1;
+        ";
+
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("room_id", roomId);
+        cmd.Parameters.AddWithValue("ringing", (int)WebRtcCallState.Ringing);
+        cmd.Parameters.AddWithValue("connected", (int)WebRtcCallState.Connected);
+        cmd.Parameters.AddWithValue("cutoff", DateTimeOffset.UtcNow.AddHours(-6));
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+
+        return MapRow(reader);
+    }
+
     private static WebRtcCallSession MapRow(NpgsqlDataReader reader) =>
         new(
             CallId: reader.GetString(0),

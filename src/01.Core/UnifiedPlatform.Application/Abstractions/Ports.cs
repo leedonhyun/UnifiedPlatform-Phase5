@@ -107,6 +107,15 @@ public interface IOffsetCommitStore
 }
 
 /// <summary>
+/// 다중 노드 환경에서 채팅방별 사용자 읽음 오프셋(워터마크)을 공유하는 저장소 포트
+/// </summary>
+public interface IReadReceiptStore
+{
+    ValueTask<long> UpdateReadOffsetAsync(string roomId, string userId, long readUpToOffset, CancellationToken ct = default);
+    ValueTask<IReadOnlyDictionary<string, long>> GetRoomReadOffsetsAsync(string roomId, CancellationToken ct = default);
+}
+
+/// <summary>
 /// 대용량 파일 바이너리 저장소 포트 (Local/NAS 또는 S3/MinIO 어댑터로 DI 교체)
 /// </summary>
 public interface IFileStorageProvider
@@ -185,4 +194,5 @@ public interface IWebRtcCallSessionStore
     ValueTask UpsertAsync(WebRtcCallSession session, CancellationToken ct = default);
     ValueTask<WebRtcCallSession?> GetAsync(string callId, CancellationToken ct = default);
     ValueTask<IReadOnlyList<WebRtcCallSession>> GetByRoomAsync(string roomId, CancellationToken ct = default);
+    ValueTask<WebRtcCallSession?> GetActiveByRoomAsync(string roomId, CancellationToken ct = default);
 }

@@ -15,7 +15,7 @@ namespace UnifiedPlatform.Application.Services;
 /// <summary>
 /// 전송 프로토콜(WebSocket/QUIC)과 무관하게 다중 채널 프레임을 해석하고
 /// 다중 디바이스 라우팅, 오프셋 리플레이, 소용량 릴레이 백프레셔 제어,
-/// WebRTC 통화/화면 공유 상태 머신(0x03)을 수행하는 핵심 유스케이스 서비스
+/// 클러스터 공유 읽음 워터마크 및 WebRTC 통화/화면 공유 상태 머신(0x03)을 수행하는 핵심 유스케이스 서비스
 /// </summary>
 public sealed class UnifiedMessageRouter
 {
@@ -25,12 +25,12 @@ public sealed class UnifiedMessageRouter
     private readonly IClusterBackplane _backplane;
     private readonly IEventLogStore _eventStore;
     private readonly IOffsetCommitStore? _offsetStore;
+    private readonly IReadReceiptStore? _readReceiptStore;
     private readonly IWebRtcCallSessionStore? _callStore;
     private readonly IServerMetricsCollector? _metrics;
     private readonly string _nodeId;
 
     private readonly ConcurrentDictionary<string, ActiveRoomCallInfo> _activeRoomCalls = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<long, string>> _roomMsgSenders = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, long>> _roomUserReadOffsets = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed record ActiveRoomCallInfo(
@@ -49,7 +49,8 @@ public sealed class UnifiedMessageRouter
         string nodeId,
         IOffsetCommitStore? offsetStore = null,
         IWebRtcCallSessionStore? callStore = null,
-        IServerMetricsCollector? metrics = null)
+        IServerMetricsCollector? metrics = null,
+        IReadReceiptStore? readReceiptStore = null)
     {
         _registry = registry;
         _backplane = backplane;
@@ -57,6 +58,7 @@ public sealed class UnifiedMessageRouter
         _offsetStore = offsetStore;
         _callStore = callStore;
         _metrics = metrics;
+        _readReceiptStore = readReceiptStore;
         _nodeId = nodeId;
 
         _backplane.BindLocalDispatcher(DispatchFromBackplaneAsync);
@@ -143,10 +145,11 @@ public sealed class UnifiedMessageRouter
 
                     await PushActiveDevicesToUserAsync(session.UserId, ct);
 
-                    if (!string.IsNullOrWhiteSpace(msg.Target) &&
-                        _activeRoomCalls.TryGetValue(msg.Target, out var activeCall))
+                    if (!string.IsNullOrWhiteSpace(msg.Target))
                     {
-                        if (!(activeCall.HostUserId == session.UserId && activeCall.HostDeviceId == session.DeviceId))
+                        var activeCall = await ResolveActiveRoomCallAsync(msg.Target, ct);
+                        if (activeCall is not null &&
+                            !(activeCall.HostUserId == session.UserId && activeCall.HostDeviceId == session.DeviceId))
                         {
                             var activeInvite = new OutboundControlMessage(
                                 Type: "CALL_INVITE",
@@ -247,9 +250,14 @@ public sealed class UnifiedMessageRouter
                     sw.Stop();
                     _metrics?.RecordChatMessagePersisted(sw.Elapsed.TotalMilliseconds);
 
-                    var msgMap = _roomMsgSenders.GetOrAdd(msg.Target, _ => new ConcurrentDictionary<long, string>());
-                    msgMap[saved.TopicOffset] = session.UserId;
-                    var initialUnread = ComputeUnreadCount(msg.Target, saved.TopicOffset, session.UserId);
+                    // 발신자 본인은 해당 메시지 오프셋까지 읽은 것으로 클러스터 읽음 워터마크 갱신
+                    if (_readReceiptStore is not null)
+                    {
+                        await _readReceiptStore.UpdateReadOffsetAsync(msg.Target, session.UserId, saved.TopicOffset, ct);
+                    }
+                    UpdateLocalReadOffset(msg.Target, session.UserId, saved.TopicOffset);
+
+                    var initialUnread = await ComputeUnreadCountAsync(msg.Target, saved.TopicOffset, session.UserId, ct);
 
                     var finalJson = JsonSerializer.Serialize(
                         outMsg with { Offset = saved.TopicOffset, UnreadCount = initialUnread },
@@ -286,6 +294,30 @@ public sealed class UnifiedMessageRouter
                     break;
                 }
         }
+    }
+
+    private async ValueTask<ActiveRoomCallInfo?> ResolveActiveRoomCallAsync(string roomId, CancellationToken ct)
+    {
+        if (_callStore is not null)
+        {
+            var stored = await _callStore.GetActiveByRoomAsync(roomId, ct);
+            if (stored is not null)
+            {
+                var info = new ActiveRoomCallInfo(
+                    CallId: stored.CallId,
+                    RoomId: stored.RoomId,
+                    HostUserId: stored.CallerUserId,
+                    HostDeviceId: stored.CallerDeviceId,
+                    MediaKind: stored.MediaKind,
+                    UpdatedAt: stored.UpdatedAt);
+                _activeRoomCalls[roomId] = info;
+                return info;
+            }
+            _activeRoomCalls.TryRemove(roomId, out _);
+            return null;
+        }
+
+        return _activeRoomCalls.TryGetValue(roomId, out var localInfo) ? localInfo : null;
     }
 
     private async ValueTask HandleFastBinaryRelayAsync(
@@ -502,7 +534,7 @@ public sealed class UnifiedMessageRouter
         }
     }
 
-    private int ComputeUnreadCount(string roomId, long messageOffset, string senderUserId)
+    private async ValueTask<int> ComputeUnreadCountAsync(string roomId, long messageOffset, string senderUserId, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(roomId) || messageOffset <= 0) return 0;
 
@@ -520,15 +552,32 @@ public sealed class UnifiedMessageRouter
         distinctRoomUsers.Remove(senderUserId);
         if (distinctRoomUsers.Count == 0) return 0;
 
+        IReadOnlyDictionary<string, long>? sharedReadMap = null;
+        if (_readReceiptStore is not null)
+        {
+            sharedReadMap = await _readReceiptStore.GetRoomReadOffsetsAsync(roomId, ct);
+            var localMap = _roomUserReadOffsets.GetOrAdd(roomId, _ => new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase));
+            foreach (var kv in sharedReadMap)
+            {
+                localMap.AddOrUpdate(kv.Key, kv.Value, (_, prev) => Math.Max(prev, kv.Value));
+            }
+        }
+
+        _roomUserReadOffsets.TryGetValue(roomId, out var fallbackLocalMap);
+
         int unread = 0;
-        _roomUserReadOffsets.TryGetValue(roomId, out var readMap);
         foreach (var uid in distinctRoomUsers)
         {
             long readUpTo = 0;
-            if (readMap is not null && readMap.TryGetValue(uid, out var off))
+            if (sharedReadMap is not null && sharedReadMap.TryGetValue(uid, out var sharedOff))
             {
-                readUpTo = off;
+                readUpTo = sharedOff;
             }
+            if (fallbackLocalMap is not null && fallbackLocalMap.TryGetValue(uid, out var localOff))
+            {
+                readUpTo = Math.Max(readUpTo, localOff);
+            }
+
             if (readUpTo < messageOffset)
             {
                 unread++;
@@ -537,15 +586,26 @@ public sealed class UnifiedMessageRouter
         return unread;
     }
 
+    private long UpdateLocalReadOffset(string roomId, string userId, long readUpToOffset)
+    {
+        var userMap = _roomUserReadOffsets.GetOrAdd(roomId, _ => new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase));
+        return userMap.AddOrUpdate(
+            userId,
+            readUpToOffset,
+            (_, prev) => Math.Max(prev, readUpToOffset));
+    }
+
     private async ValueTask BroadcastReadReceiptAsync(string roomId, string readerUserId, string readerDeviceId, long readUpToOffset, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(roomId) || readUpToOffset <= 0) return;
 
-        var userMap = _roomUserReadOffsets.GetOrAdd(roomId, _ => new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase));
-        long updatedOffset = userMap.AddOrUpdate(
-            readerUserId,
-            readUpToOffset,
-            (_, prev) => Math.Max(prev, readUpToOffset));
+        long updatedOffset = UpdateLocalReadOffset(roomId, readerUserId, readUpToOffset);
+        if (_readReceiptStore is not null)
+        {
+            var persistedOffset = await _readReceiptStore.UpdateReadOffsetAsync(roomId, readerUserId, readUpToOffset, ct);
+            updatedOffset = Math.Max(updatedOffset, persistedOffset);
+            UpdateLocalReadOffset(roomId, readerUserId, updatedOffset);
+        }
 
         var receiptMsg = new OutboundControlMessage(
             Type: "READ_RECEIPT",
@@ -601,9 +661,57 @@ public sealed class UnifiedMessageRouter
         _metrics?.RecordOutboundDispatch(conns.Count, bytes.Length);
     }
 
+    private void SyncLocalStateFromBackplaneEnvelope(ClusterEnvelope env)
+    {
+        if (env.JsonPayload is null || string.Equals(env.SourceNodeId, _nodeId, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        try
+        {
+            if (env.Kind == ClusterEnvelopeKind.TopicBroadcast)
+            {
+                var parsed = JsonSerializer.Deserialize(env.JsonPayload, PlatformJsonContext.Default.OutboundControlMessage);
+                if (parsed is not null &&
+                    string.Equals(parsed.Type, "READ_RECEIPT", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(parsed.Room) &&
+                    !string.IsNullOrWhiteSpace(parsed.From) &&
+                    parsed.Offset is > 0)
+                {
+                    UpdateLocalReadOffset(parsed.Room, parsed.From, parsed.Offset.Value);
+                }
+            }
+            else if (env.Kind is ClusterEnvelopeKind.TopicWebRtcBroadcast or ClusterEnvelopeKind.WebRtcSignal)
+            {
+                var parsed = JsonSerializer.Deserialize(env.JsonPayload, PlatformJsonContext.Default.OutboundControlMessage);
+                if (parsed is null || string.IsNullOrWhiteSpace(parsed.Room)) return;
+
+                var sigType = parsed.Type.ToUpperInvariant();
+                if (sigType is "CALL_INVITE" or "CALL_ACCEPT" or "OFFER")
+                {
+                    _activeRoomCalls[parsed.Room] = new ActiveRoomCallInfo(
+                        CallId: parsed.CallId ?? Guid.NewGuid().ToString("N")[..12],
+                        RoomId: parsed.Room,
+                        HostUserId: parsed.From ?? "unknown",
+                        HostDeviceId: parsed.DeviceId ?? "unknown",
+                        MediaKind: ParseMediaKind(parsed.MediaKind),
+                        UpdatedAt: parsed.Ts ?? DateTimeOffset.UtcNow);
+                }
+                else if (sigType == "CALL_HANGUP")
+                {
+                    _activeRoomCalls.TryRemove(parsed.Room, out _);
+                }
+            }
+        }
+        catch
+        {
+            // 메타데이터 로컬 캐시 동기화 보조 처리이므로 파싱 예외가 배달을 차단하지 않도록 무시
+        }
+    }
+
     private async ValueTask DispatchFromBackplaneAsync(ClusterEnvelope env, CancellationToken ct)
     {
         _metrics?.RecordBackplaneReceived();
+        SyncLocalStateFromBackplaneEnvelope(env);
 
         switch (env.Kind)
         {

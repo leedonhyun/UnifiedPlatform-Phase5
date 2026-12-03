@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
@@ -12,16 +11,16 @@ using UnifiedPlatform.Domain.Entities;
 namespace UnifiedPlatform.Persistence.Postgres;
 
 /// <summary>
-/// PostgreSQL 기반 영속 이벤트 로그 저장소 + 비동기 COPY 바이너리 배치 워커 + 청크 업로드 세션 저장소
+/// 다중 노드 환경에서도 원자적 토픽 오프셋 발급, 그룹 커밋 기반 내구성 보장 COPY 적재,
+/// 컨슈머 오프셋 커밋, 방 단위 읽음 오프셋(워터마크) 및 청크 업로드 세션을 제공하는 PostgreSQL 저장소
 /// </summary>
-public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, IOffsetCommitStore, IUploadSessionStore, IPersistenceQueueMetrics, IAsyncDisposable
+public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, IOffsetCommitStore, IReadReceiptStore, IUploadSessionStore, IPersistenceQueueMetrics, IAsyncDisposable
 {
+    private sealed record PendingEventWrite(StreamEvent Event, TaskCompletionSource<bool> CommitTcs);
+
     private readonly NpgsqlDataSource _dataSource;
     private readonly ILogger<PostgresEventLogStore> _logger;
-    private readonly Channel<StreamEvent> _writeQueue;
-    private readonly ConcurrentDictionary<string, long> _topicOffsets = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _initLocks = new();
-    private long _globalSequence;
+    private readonly Channel<PendingEventWrite> _writeQueue;
 
     public int PendingWriteQueueCount => _writeQueue.Reader.CanCount ? _writeQueue.Reader.Count : 0;
 
@@ -29,7 +28,7 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
     {
         _dataSource = NpgsqlDataSource.Create(connectionString);
         _logger = logger;
-        _writeQueue = Channel.CreateBounded<StreamEvent>(new BoundedChannelOptions(100_000)
+        _writeQueue = Channel.CreateBounded<PendingEventWrite>(new BoundedChannelOptions(100_000)
         {
             FullMode = BoundedChannelFullMode.Wait
         });
@@ -55,6 +54,21 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
             CREATE INDEX IF NOT EXISTS idx_stream_events_topic_offset
                 ON stream_events (topic, partition_id, topic_offset);
 
+            CREATE TABLE IF NOT EXISTS topic_offset_sequences (
+                topic          VARCHAR(128) NOT NULL,
+                partition_id   INT NOT NULL DEFAULT 0,
+                current_offset BIGINT NOT NULL,
+                updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (topic, partition_id)
+            );
+
+            INSERT INTO topic_offset_sequences (topic, partition_id, current_offset, updated_at)
+            SELECT topic, partition_id, COALESCE(MAX(topic_offset), 0), NOW()
+            FROM stream_events
+            GROUP BY topic, partition_id
+            ON CONFLICT (topic, partition_id)
+            DO UPDATE SET current_offset = GREATEST(topic_offset_sequences.current_offset, EXCLUDED.current_offset);
+
             CREATE TABLE IF NOT EXISTS consumer_offsets (
                 consumer_group   VARCHAR(128) NOT NULL,
                 topic            VARCHAR(128) NOT NULL,
@@ -62,6 +76,14 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
                 committed_offset BIGINT NOT NULL,
                 updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (consumer_group, topic, partition_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS room_read_receipts (
+                room_id            VARCHAR(128) NOT NULL,
+                user_id            VARCHAR(128) NOT NULL,
+                read_up_to_offset  BIGINT NOT NULL,
+                updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (room_id, user_id)
             );
 
             CREATE TABLE IF NOT EXISTS file_upload_sessions (
@@ -89,30 +111,23 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    private async ValueTask EnsureTopicOffsetLoadedAsync(string topic, int partitionId, CancellationToken ct)
+    private async ValueTask<long> AllocateNextTopicOffsetAsync(string topic, int partitionId, CancellationToken ct)
     {
-        var key = $"{topic}:{partitionId}";
-        if (_topicOffsets.ContainsKey(key)) return;
+        const string sql = @"
+            INSERT INTO topic_offset_sequences (topic, partition_id, current_offset, updated_at)
+            VALUES ($1, $2, 1, NOW())
+            ON CONFLICT (topic, partition_id)
+            DO UPDATE SET
+                current_offset = topic_offset_sequences.current_offset + 1,
+                updated_at = NOW()
+            RETURNING current_offset;";
 
-        var gate = _initLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(ct);
-        try
-        {
-            if (_topicOffsets.ContainsKey(key)) return;
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue(topic);
+        cmd.Parameters.AddWithValue(partitionId);
 
-            await using var cmd = _dataSource.CreateCommand(
-                "SELECT COALESCE(MAX(topic_offset), 0) FROM stream_events WHERE topic = $1 AND partition_id = $2");
-            cmd.Parameters.AddWithValue(topic);
-            cmd.Parameters.AddWithValue(partitionId);
-
-            var result = await cmd.ExecuteScalarAsync(ct);
-            long maxOffset = result is long l ? l : Convert.ToInt64(result ?? 0L);
-            _topicOffsets[key] = maxOffset;
-        }
-        finally
-        {
-            gate.Release();
-        }
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return result is long l ? l : Convert.ToInt64(result ?? 1L);
     }
 
     public async ValueTask<StreamEvent> AppendEventAsync(
@@ -125,16 +140,12 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
         string payloadJson,
         CancellationToken ct = default)
     {
-        await EnsureTopicOffsetLoadedAsync(topic, partitionId, ct);
-
-        var key = $"{topic}:{partitionId}";
-        long nextOffset = _topicOffsets.AddOrUpdate(key, 1L, (_, current) => current + 1);
-        long globalId = Interlocked.Increment(ref _globalSequence);
-
+        // 다중 노드 간 오프셋 충돌/역전을 방지하기 위해 DB 행 잠금 기반 원자적 시퀀스로 오프셋 채번
+        long nextOffset = await AllocateNextTopicOffsetAsync(topic, partitionId, ct);
         var enrichedJson = InjectOffsetIntoJson(payloadJson, nextOffset);
 
         var ev = new StreamEvent(
-            GlobalId: globalId,
+            GlobalId: nextOffset,
             Topic: topic,
             PartitionId: partitionId,
             TopicOffset: nextOffset,
@@ -145,7 +156,11 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
             PayloadJson: enrichedJson,
             CreatedAt: DateTimeOffset.UtcNow);
 
-        await _writeQueue.Writer.WriteAsync(ev, ct);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await _writeQueue.Writer.WriteAsync(new PendingEventWrite(ev, tcs), ct);
+
+        // 그룹 커밋 COPY 완료까지 대기하여 브로드캐스트 직후 ReadAfterOffsetAsync 조회 시 누락 방지
+        await tcs.Task.WaitAsync(ct);
         return ev;
     }
 
@@ -231,6 +246,51 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
         return result is long l ? l : Convert.ToInt64(result ?? 0L);
     }
 
+    public async ValueTask<long> UpdateReadOffsetAsync(string roomId, string userId, long readUpToOffset, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(roomId) || string.IsNullOrWhiteSpace(userId) || readUpToOffset <= 0)
+            return 0L;
+
+        const string sql = @"
+            INSERT INTO room_read_receipts (room_id, user_id, read_up_to_offset, updated_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (room_id, user_id)
+            DO UPDATE SET
+                read_up_to_offset = GREATEST(room_read_receipts.read_up_to_offset, EXCLUDED.read_up_to_offset),
+                updated_at = NOW()
+            RETURNING read_up_to_offset;";
+
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue(roomId);
+        cmd.Parameters.AddWithValue(userId);
+        cmd.Parameters.AddWithValue(readUpToOffset);
+
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return result is long l ? l : Convert.ToInt64(result ?? readUpToOffset);
+    }
+
+    public async ValueTask<IReadOnlyDictionary<string, long>> GetRoomReadOffsetsAsync(string roomId, CancellationToken ct = default)
+    {
+        var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(roomId)) return map;
+
+        const string sql = @"
+            SELECT user_id, read_up_to_offset
+            FROM room_read_receipts
+            WHERE LOWER(room_id) = LOWER($1);";
+
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue(roomId);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            map[reader.GetString(0)] = reader.GetInt64(1);
+        }
+
+        return map;
+    }
+
     public async ValueTask SaveSessionAsync(FileUploadSession s, CancellationToken ct = default)
     {
         const string sql = @"
@@ -301,14 +361,17 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var batch = new List<StreamEvent>(500);
+        var batch = new List<PendingEventWrite>(500);
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (!await _writeQueue.Reader.WaitToReadAsync(stoppingToken))
-                    break;
+                if (batch.Count == 0)
+                {
+                    if (!await _writeQueue.Reader.WaitToReadAsync(stoppingToken))
+                        break;
+                }
 
                 while (batch.Count < 500 && _writeQueue.Reader.TryRead(out var item))
                 {
@@ -318,30 +381,40 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
                 if (batch.Count > 0)
                 {
                     await BulkCopyBatchAsync(batch, stoppingToken);
+                    foreach (var item in batch)
+                    {
+                        item.CommitTcs.TrySetResult(true);
+                    }
                     batch.Clear();
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
+                foreach (var item in batch)
+                {
+                    item.CommitTcs.TrySetCanceled(stoppingToken);
+                }
+                batch.Clear();
                 break;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "PostgreSQL COPY 배치 적재 중 오류 발생 (재시도 대기)");
-                await Task.Delay(500, stoppingToken);
+                _logger.LogError(ex, "PostgreSQL COPY 배치 적재 중 오류 발생 (재시도 대기, 건수={Count})", batch.Count);
+                await Task.Delay(250, stoppingToken);
             }
         }
     }
 
-    private async Task BulkCopyBatchAsync(List<StreamEvent> batch, CancellationToken ct)
+    private async Task BulkCopyBatchAsync(List<PendingEventWrite> batch, CancellationToken ct)
     {
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
         await using var writer = await conn.BeginBinaryImportAsync(
             "COPY stream_events (topic, partition_id, topic_offset, event_type, sender_id, device_id, node_id, payload, created_at) FROM STDIN (FORMAT BINARY)",
             ct);
 
-        foreach (var ev in batch)
+        foreach (var item in batch)
         {
+            var ev = item.Event;
             await writer.StartRowAsync(ct);
             await writer.WriteAsync(ev.Topic, NpgsqlDbType.Varchar, ct);
             await writer.WriteAsync(ev.PartitionId, NpgsqlDbType.Integer, ct);
@@ -357,7 +430,7 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
         await writer.CompleteAsync(ct);
     }
 
-    public  async ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         _writeQueue.Writer.TryComplete();
         await _dataSource.DisposeAsync();

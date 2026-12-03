@@ -22,6 +22,10 @@ var nodeId = builder.Configuration["NodeId"] ?? Environment.MachineName;
 var port = builder.Configuration.GetValue<int?>("Port") ?? 5001;
 var verboseSessionLogs = builder.Configuration.GetValue("Logging:VerboseSessionLogs", false);
 
+var certPath = builder.Configuration["Kestrel:CertificatePath"] ?? @"D:\local.moleee.com.pfx";
+var certPassword = builder.Configuration["Kestrel:CertificatePassword"] ?? "12345";
+var useHttps = builder.Configuration.GetValue("Kestrel:UseHttps", true);
+
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.Limits.MaxConcurrentConnections = 150_000;
@@ -29,7 +33,10 @@ builder.WebHost.ConfigureKestrel(options =>
     options.ListenAnyIP(port, listenOptions =>
     {
         listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
-        listenOptions.UseHttps(@"D:\local.moleee.com.pfx", "12345");
+        if (useHttps && !string.IsNullOrWhiteSpace(certPath) && File.Exists(certPath))
+        {
+            listenOptions.UseHttps(certPath, certPassword);
+        }
     });
 });
 
@@ -44,6 +51,7 @@ if (persistenceProvider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
         new PostgresEventLogStore(pgConn, sp.GetRequiredService<ILogger<PostgresEventLogStore>>()));
     builder.Services.AddSingleton<IEventLogStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddSingleton<IOffsetCommitStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
+    builder.Services.AddSingleton<IReadReceiptStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddSingleton<IUploadSessionStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddSingleton<IPersistenceQueueMetrics>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PostgresEventLogStore>());
@@ -59,10 +67,13 @@ if (persistenceProvider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
 }
 else
 {
+    builder.Services.AddSingleton<IConnectionRegistry, InMemoryConnectionRegistry>();
     builder.Services.AddSingleton<IEventLogStore, InMemoryEventLogStore>();
     builder.Services.AddSingleton<IOffsetCommitStore, InMemoryOffsetCommitStore>();
+    builder.Services.AddSingleton<IReadReceiptStore, InMemoryReadReceiptStore>();
     builder.Services.AddSingleton<IUploadSessionStore, InMemoryUploadSessionStore>();
-        }
+    builder.Services.AddSingleton<IWebRtcCallSessionStore, InMemoryWebRtcCallSessionStore>();
+}
 
 // 2. Cluster Backplane Provider 선택 (InMemory | Nats | Redis)
 var backplaneProvider = builder.Configuration["Backplane:Provider"] ?? "InMemory";
@@ -99,9 +110,10 @@ if (storageProvider.Equals("S3", StringComparison.OrdinalIgnoreCase))
 }
 else
 {
-    var uploadRoot = Path.Combine(
-        builder.Environment.ContentRootPath,
-        builder.Configuration["Storage:UploadPath"] ?? "uploads");
+    var configuredUploadPath = builder.Configuration["Storage:UploadPath"] ?? "uploads";
+    var uploadRoot = Path.IsPathRooted(configuredUploadPath)
+        ? configuredUploadPath
+        : Path.Combine(builder.Environment.ContentRootPath, configuredUploadPath);
     builder.Services.AddSingleton<IFileStorageProvider>(new LocalDiskFileStorageProvider(uploadRoot));
 }
 
@@ -133,7 +145,8 @@ builder.Services.AddSingleton(sp => new UnifiedMessageRouter(
     nodeId,
     sp.GetService<IOffsetCommitStore>(),
     sp.GetService<IWebRtcCallSessionStore>(),
-    sp.GetService<IServerMetricsCollector>()));
+    sp.GetService<IServerMetricsCollector>(),
+    sp.GetService<IReadReceiptStore>()));
 
 builder.Services.AddSingleton(sp => new ResumableUploadService(
     sp.GetRequiredService<IFileStorageProvider>(),
@@ -350,6 +363,12 @@ app.MapGet("/health", (IConnectionRegistry reg, IClusterBackplane bp, IFileStora
 Console.WriteLine($"==================================================");
 Console.WriteLine($"[UnifiedPlatform .NET 10 - Phase 4] Node={nodeId} | Port={port}");
 Console.WriteLine($"Persistence={persistenceProvider} | Backplane={backplaneProvider} | Storage={storageProvider}");
+if (!backplaneProvider.Equals("InMemory", StringComparison.OrdinalIgnoreCase) &&
+    storageProvider.Equals("Local", StringComparison.OrdinalIgnoreCase) &&
+    !Path.IsPathRooted(builder.Configuration["Storage:UploadPath"] ?? "uploads"))
+{
+    Console.WriteLine("[WARNING] 다중 노드 백플레인 활성화 상태에서 상대 경로 Local 디스크 스토리지를 사용 중입니다. 공유 NAS 경로 또는 Storage:Provider=S3 설정을 권장합니다.");
+}
 Console.WriteLine($"Dashboard UI: /dashboard.html (API: /api/ops/dashboard)");
 Console.WriteLine($"==================================================");
 
