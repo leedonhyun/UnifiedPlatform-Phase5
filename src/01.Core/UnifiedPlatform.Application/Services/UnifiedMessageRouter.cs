@@ -506,13 +506,13 @@ public sealed class UnifiedMessageRouter
     {
         if (string.IsNullOrWhiteSpace(roomId) || messageOffset <= 0) return 0;
 
-        var subs = _registry.GetTopicSubscribers(roomId);
+        var subscriberUsers = _registry.GetTopicSubscriberUserIds(roomId);
         var distinctRoomUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var sub in subs)
+        foreach (var uid in subscriberUsers)
         {
-            if (sub.IsOpen && !string.IsNullOrWhiteSpace(sub.Session.UserId))
+            if (!string.IsNullOrWhiteSpace(uid))
             {
-                distinctRoomUsers.Add(sub.Session.UserId);
+                distinctRoomUsers.Add(uid);
             }
         }
 

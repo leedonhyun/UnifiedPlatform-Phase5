@@ -47,13 +47,22 @@ if (persistenceProvider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
     builder.Services.AddSingleton<IUploadSessionStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddSingleton<IPersistenceQueueMetrics>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PostgresEventLogStore>());
+
+    builder.Services.AddSingleton(sp =>
+        new PostgresConnectionRegistry(pgConn, nodeId, sp.GetRequiredService<ILogger<PostgresConnectionRegistry>>()));
+    builder.Services.AddSingleton<IConnectionRegistry>(sp => sp.GetRequiredService<PostgresConnectionRegistry>());
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<PostgresConnectionRegistry>());
+
+    builder.Services.AddSingleton(sp =>
+        new PostgresWebRtcCallSessionStore(pgConn, sp.GetRequiredService<ILogger<PostgresWebRtcCallSessionStore>>()));
+    builder.Services.AddSingleton<IWebRtcCallSessionStore>(sp => sp.GetRequiredService<PostgresWebRtcCallSessionStore>());
 }
 else
 {
     builder.Services.AddSingleton<IEventLogStore, InMemoryEventLogStore>();
     builder.Services.AddSingleton<IOffsetCommitStore, InMemoryOffsetCommitStore>();
     builder.Services.AddSingleton<IUploadSessionStore, InMemoryUploadSessionStore>();
-}
+        }
 
 // 2. Cluster Backplane Provider 선택 (InMemory | Nats | Redis)
 var backplaneProvider = builder.Configuration["Backplane:Provider"] ?? "InMemory";
@@ -104,10 +113,8 @@ var turnTtl = builder.Configuration.GetValue("WebRtc:CredentialTtlSeconds", 3600
 
 builder.Services.AddSingleton<ITurnCredentialProvider>(
     new HmacTurnCredentialProvider(new TurnServerOptions(stunUrls, turnUrls, turnSecret, turnTtl)));
-builder.Services.AddSingleton<IWebRtcCallSessionStore, InMemoryWebRtcCallSessionStore>();
 
 // 5. Core Services & Real-Time Operations Dashboard DI 조립
-builder.Services.AddSingleton<IConnectionRegistry, InMemoryConnectionRegistry>();
 builder.Services.AddSingleton(sp => new ServerMetricsService(
     sp.GetRequiredService<IConnectionRegistry>(),
     nodeId,
@@ -143,6 +150,14 @@ var app = builder.Build();
 if (app.Services.GetService<PostgresEventLogStore>() is { } pgStore)
 {
     await pgStore.InitializeSchemaAsync();
+}
+if (app.Services.GetService<PostgresConnectionRegistry>() is { } pgReg)
+{
+    await pgReg.InitializeSchemaAsync();
+}
+if (app.Services.GetService<PostgresWebRtcCallSessionStore>() is { } pgCallStore)
+{
+    await pgCallStore.InitializeSchemaAsync();
 }
 
 app.UseCors();
@@ -314,6 +329,7 @@ app.MapGet("/api/ops/dashboard", (ServerMetricsService metricsService) =>
 });
 
 app.MapGet("/dashboard", () => Results.Redirect("/dashboard.html"));
+app.MapGet("/clusterdashboard", () => Results.Redirect("/clusterdashboard.html"));
 
 app.MapGet("/health", (IConnectionRegistry reg, IClusterBackplane bp, IFileStorageProvider storage) =>
     Results.Ok(new
@@ -327,6 +343,7 @@ app.MapGet("/health", (IConnectionRegistry reg, IClusterBackplane bp, IFileStora
         backplane = bp.ProviderName,
         storage = storage.ProviderName,
         localConnections = reg.TotalLocalConnections,
+        clusterConnections = reg.TotalClusterConnections,
         activeRooms = reg.TotalActiveRooms
     }));
 

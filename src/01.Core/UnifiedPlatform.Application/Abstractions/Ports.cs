@@ -30,6 +30,12 @@ public interface IConnectionRegistry
     void UnsubscribeAllTopics(Guid connectionId);
 
     IReadOnlyCollection<IClientConnection> GetTopicSubscribers(string topic);
+    IReadOnlyCollection<string> GetTopicSubscriberUserIds(string topic) =>
+        GetTopicSubscribers(topic)
+            .Select(c => c.Session.UserId)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    int TotalClusterConnections => TotalLocalConnections;
     int TotalLocalConnections { get; }
     int TotalActiveRooms { get; }
     long TotalTopicSubscriptions { get; }
