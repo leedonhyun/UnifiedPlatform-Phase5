@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -10,11 +11,31 @@ namespace UnifiedPlatform.Persistence.Postgres;
 /// <summary>
 /// 다중 서버 / 다중 프로세스(Web Garden) 환경에서 활성 연결 및 토픽 구독 상태를 PostgreSQL로 동기화하는 레지스트리.
 /// - 실제 WebSocket/QUIC 파이프(IClientConnection)는 로컬 프로세스 메모리에 유지하여 프레임 전송 지연을 방지
-/// - 연결/해제/토픽 구독 메타데이터는 PostgreSQL 테이블에 실시간 반영하여 노드 간 전체 방 구독자(읽음 카운트 등) 및 클러스터 카운트를 일관되게 계산
+/// - 연결/해제/토픽 구독 메타데이터는 채널 큐로 직렬화하여 DB 커넥션 풀 폭주를 방지하고 PostgreSQL에 반영
 /// - 노드 비정상 종료 시 고아 세션(Stale Heartbeat)을 백그라운드 워커가 자동 정리
 /// </summary>
 public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionRegistry, IAsyncDisposable
 {
+    private enum RegistryOpKind
+    {
+        UpsertConnection,
+        DeleteConnection,
+        SubscribeTopic,
+        UnsubscribeTopic,
+        UnsubscribeAllTopics
+    }
+
+    private sealed record RegistryOp(
+        RegistryOpKind Kind,
+        Guid ConnectionId,
+        string? Topic = null,
+        string? UserId = null,
+        string? DeviceId = null,
+        string? DeviceName = null,
+        int Platform = 0,
+        string? NodeId = null,
+        DateTimeOffset ConnectedAt = default);
+
     private readonly InMemoryConnectionRegistry _local = new();
     private readonly NpgsqlDataSource _dataSource;
     private readonly string _nodeId;
@@ -22,13 +43,15 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
 
     private readonly ConcurrentDictionary<Guid, IClientConnection> _localIdToConn = new();
     private readonly ConcurrentDictionary<string, CachedUserIds> _roomUserCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Channel<RegistryOp> _opQueue;
+
     private volatile int _clusterConnections;
     private volatile int _clusterActiveRooms;
     private long _clusterTopicSubscriptions;
 
     private static readonly TimeSpan StaleThreshold = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan RoomUserCacheTtl = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan RoomUserCacheTtl = TimeSpan.FromMilliseconds(1500);
 
     private sealed record CachedUserIds(IReadOnlyCollection<string> UserIds, DateTimeOffset ExpiresAt);
 
@@ -40,6 +63,10 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
         _dataSource = NpgsqlDataSource.Create(connectionString);
         _nodeId = nodeId;
         _logger = logger;
+        _opQueue = Channel.CreateBounded<RegistryOp>(new BoundedChannelOptions(100_000)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
     }
 
     public int TotalLocalConnections => _local.TotalLocalConnections;
@@ -95,14 +122,15 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
         _localIdToConn[connection.Session.ConnectionId] = connection;
         var s = connection.Session;
 
-        _ = PersistRegisterConnectionAsync(
-            s.ConnectionId,
-            s.UserId,
-            s.DeviceId,
-            s.DeviceName,
-            (int)s.Platform,
-            s.NodeId,
-            s.ConnectedAt);
+        _opQueue.Writer.TryWrite(new RegistryOp(
+            Kind: RegistryOpKind.UpsertConnection,
+            ConnectionId: s.ConnectionId,
+            UserId: s.UserId,
+            DeviceId: s.DeviceId,
+            DeviceName: s.DeviceName,
+            Platform: (int)s.Platform,
+            NodeId: s.NodeId,
+            ConnectedAt: s.ConnectedAt));
     }
 
     public void UnregisterConnection(Guid connectionId)
@@ -110,7 +138,10 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
         _localIdToConn.TryRemove(connectionId, out _);
         _local.UnregisterConnection(connectionId);
         _roomUserCache.Clear();
-        _ = PersistUnregisterConnectionAsync(connectionId);
+
+        _opQueue.Writer.TryWrite(new RegistryOp(
+            Kind: RegistryOpKind.DeleteConnection,
+            ConnectionId: connectionId));
     }
 
     public IReadOnlyCollection<IClientConnection> GetUserConnections(string userId) =>
@@ -124,30 +155,46 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
         _local.SubscribeTopic(topic, connectionId);
         _roomUserCache.TryRemove(topic, out _);
 
-        var userId = _localIdToConn.TryGetValue(connectionId, out var conn)
-            ? conn.Session.UserId
-            : "unknown";
-        _ = PersistSubscribeTopicAsync(topic, connectionId, userId);
+        var conn = _localIdToConn.TryGetValue(connectionId, out var c) ? c : null;
+        var s = conn?.Session;
+
+        _opQueue.Writer.TryWrite(new RegistryOp(
+            Kind: RegistryOpKind.SubscribeTopic,
+            ConnectionId: connectionId,
+            Topic: topic,
+            UserId: s?.UserId ?? "unknown",
+            DeviceId: s?.DeviceId,
+            DeviceName: s?.DeviceName,
+            Platform: s is not null ? (int)s.Platform : 0,
+            NodeId: s?.NodeId ?? _nodeId,
+            ConnectedAt: s?.ConnectedAt ?? DateTimeOffset.UtcNow));
     }
 
     public void UnsubscribeTopic(string topic, Guid connectionId)
     {
         _local.UnsubscribeTopic(topic, connectionId);
         _roomUserCache.TryRemove(topic, out _);
-        _ = PersistUnsubscribeTopicAsync(topic, connectionId);
+
+        _opQueue.Writer.TryWrite(new RegistryOp(
+            Kind: RegistryOpKind.UnsubscribeTopic,
+            ConnectionId: connectionId,
+            Topic: topic));
     }
 
     public void UnsubscribeAllTopics(Guid connectionId)
     {
         _local.UnsubscribeAllTopics(connectionId);
         _roomUserCache.Clear();
-        _ = PersistUnsubscribeAllTopicsAsync(connectionId);
+
+        _opQueue.Writer.TryWrite(new RegistryOp(
+            Kind: RegistryOpKind.UnsubscribeAllTopics,
+            ConnectionId: connectionId));
     }
 
     public IReadOnlyCollection<IClientConnection> GetTopicSubscribers(string topic) =>
         _local.GetTopicSubscribers(topic);
 
-    public IReadOnlyCollection<string> GetTopicSubscriberUserIds(string topic)
+    public async ValueTask<IReadOnlyCollection<string>> GetTopicSubscriberUserIdsAsync(string topic, CancellationToken ct = default)
     {
         var now = DateTimeOffset.UtcNow;
         if (_roomUserCache.TryGetValue(topic, out var cached) && cached.ExpiresAt > now)
@@ -161,11 +208,11 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
                 SELECT DISTINCT s.user_id
                 FROM cluster_topic_subscriptions s
                 INNER JOIN cluster_connections c ON c.connection_id = s.connection_id
-                WHERE s.topic = @topic
+                WHERE LOWER(s.topic) = LOWER(@topic)
                   AND c.last_heartbeat >= @cutoff;
             ";
 
-            using var cmd = _dataSource.CreateCommand(sql);
+            await using var cmd = _dataSource.CreateCommand(sql);
             cmd.Parameters.AddWithValue("topic", topic);
             cmd.Parameters.AddWithValue("cutoff", now.Subtract(StaleThreshold));
 
@@ -175,8 +222,8 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
                 users.Add(uid);
             }
 
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
             {
                 users.Add(reader.GetString(0));
             }
@@ -192,7 +239,84 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
         }
     }
 
+    public IReadOnlyCollection<string> GetTopicSubscriberUserIds(string topic)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (_roomUserCache.TryGetValue(topic, out var cached) && cached.ExpiresAt > now)
+        {
+            return cached.UserIds;
+        }
+
+        // 캐시 미스 시에는 먼저 로컬 구독자 목록을 반환하고 백그라운드에서 비동기 갱신하여 동기 DB 호출로 인한 풀 고갈을 방지
+        var localUsers = ((IConnectionRegistry)_local).GetTopicSubscriberUserIds(topic);
+        _roomUserCache[topic] = new CachedUserIds(localUsers, now.Add(RoomUserCacheTtl));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await GetTopicSubscriberUserIdsAsync(topic, CancellationToken.None);
+            }
+            catch { }
+        });
+        return localUsers;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var queueWorker = ProcessRegistryOperationsAsync(stoppingToken);
+        var heartbeatWorker = RunHeartbeatLoopAsync(stoppingToken);
+        await Task.WhenAll(queueWorker, heartbeatWorker);
+    }
+
+    private async Task ProcessRegistryOperationsAsync(CancellationToken stoppingToken)
+    {
+        await foreach (var op in _opQueue.Reader.ReadAllAsync(stoppingToken))
+        {
+            try
+            {
+                switch (op.Kind)
+                {
+                    case RegistryOpKind.UpsertConnection:
+                        await PersistRegisterConnectionAsync(
+                            op.ConnectionId,
+                            op.UserId ?? "unknown",
+                            op.DeviceId ?? "unknown",
+                            op.DeviceName ?? "unknown",
+                            op.Platform,
+                            op.NodeId ?? _nodeId,
+                            op.ConnectedAt == default ? DateTimeOffset.UtcNow : op.ConnectedAt,
+                            stoppingToken);
+                        break;
+
+                    case RegistryOpKind.DeleteConnection:
+                        await PersistUnregisterConnectionAsync(op.ConnectionId, stoppingToken);
+                        break;
+
+                    case RegistryOpKind.SubscribeTopic:
+                        await PersistSubscribeTopicWithConnectionEnsureAsync(op, stoppingToken);
+                        break;
+
+                    case RegistryOpKind.UnsubscribeTopic:
+                        await PersistUnsubscribeTopicAsync(op.Topic ?? string.Empty, op.ConnectionId, stoppingToken);
+                        break;
+
+                    case RegistryOpKind.UnsubscribeAllTopics:
+                        await PersistUnsubscribeAllTopicsAsync(op.ConnectionId, stoppingToken);
+                        break;
+                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "PostgreSQL 레지스트리 큐 처리 실패: Kind={Kind}, ConnectionId={ConnectionId}", op.Kind, op.ConnectionId);
+            }
+        }
+    }
+
+    private async Task RunHeartbeatLoopAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -270,113 +394,94 @@ public sealed class PostgresConnectionRegistry : BackgroundService, IConnectionR
         string deviceName,
         int platform,
         string nodeId,
-        DateTimeOffset connectedAt)
+        DateTimeOffset connectedAt,
+        CancellationToken ct)
     {
-        try
-        {
-            const string sql = @"
-                INSERT INTO cluster_connections
-                    (connection_id, user_id, device_id, device_name, platform, node_id, connected_at, last_heartbeat)
-                VALUES
-                    (@connection_id, @user_id, @device_id, @device_name, @platform, @node_id, @connected_at, NOW())
-                ON CONFLICT (connection_id) DO UPDATE SET
-                    user_id = EXCLUDED.user_id,
-                    device_id = EXCLUDED.device_id,
-                    device_name = EXCLUDED.device_name,
-                    platform = EXCLUDED.platform,
-                    node_id = EXCLUDED.node_id,
-                    last_heartbeat = NOW();
-            ";
+        const string sql = @"
+            INSERT INTO cluster_connections
+                (connection_id, user_id, device_id, device_name, platform, node_id, connected_at, last_heartbeat)
+            VALUES
+                (@connection_id, @user_id, @device_id, @device_name, @platform, @node_id, @connected_at, NOW())
+            ON CONFLICT (connection_id) DO UPDATE SET
+                user_id = EXCLUDED.user_id,
+                device_id = EXCLUDED.device_id,
+                device_name = EXCLUDED.device_name,
+                platform = EXCLUDED.platform,
+                node_id = EXCLUDED.node_id,
+                last_heartbeat = NOW();
+        ";
 
-            await using var cmd = _dataSource.CreateCommand(sql);
-            cmd.Parameters.AddWithValue("connection_id", connectionId);
-            cmd.Parameters.AddWithValue("user_id", userId);
-            cmd.Parameters.AddWithValue("device_id", deviceId);
-            cmd.Parameters.AddWithValue("device_name", deviceName);
-            cmd.Parameters.AddWithValue("platform", platform);
-            cmd.Parameters.AddWithValue("node_id", nodeId);
-            cmd.Parameters.AddWithValue("connected_at", connectedAt);
-            await cmd.ExecuteNonQueryAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "PostgreSQL 연결 등록 동기화 실패: {ConnectionId}", connectionId);
-        }
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("connection_id", connectionId);
+        cmd.Parameters.AddWithValue("user_id", userId);
+        cmd.Parameters.AddWithValue("device_id", deviceId);
+        cmd.Parameters.AddWithValue("device_name", deviceName);
+        cmd.Parameters.AddWithValue("platform", platform);
+        cmd.Parameters.AddWithValue("node_id", nodeId);
+        cmd.Parameters.AddWithValue("connected_at", connectedAt);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    private async Task PersistUnregisterConnectionAsync(Guid connectionId)
+    private async Task PersistUnregisterConnectionAsync(Guid connectionId, CancellationToken ct)
     {
-        try
-        {
-            const string sql = "DELETE FROM cluster_connections WHERE connection_id = @connection_id;";
-            await using var cmd = _dataSource.CreateCommand(sql);
-            cmd.Parameters.AddWithValue("connection_id", connectionId);
-            await cmd.ExecuteNonQueryAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "PostgreSQL 연결 해제 동기화 실패: {ConnectionId}", connectionId);
-        }
+        const string sql = "DELETE FROM cluster_connections WHERE connection_id = @connection_id;";
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("connection_id", connectionId);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    private async Task PersistSubscribeTopicAsync(string topic, Guid connectionId, string userId)
+    private async Task PersistSubscribeTopicWithConnectionEnsureAsync(RegistryOp op, CancellationToken ct)
     {
-        try
-        {
-            const string sql = @"
-                INSERT INTO cluster_topic_subscriptions (topic, connection_id, user_id, node_id, subscribed_at)
-                VALUES (@topic, @connection_id, @user_id, @node_id, NOW())
-                ON CONFLICT (topic, connection_id) DO NOTHING;
-            ";
+        if (string.IsNullOrWhiteSpace(op.Topic)) return;
 
-            await using var cmd = _dataSource.CreateCommand(sql);
-            cmd.Parameters.AddWithValue("topic", topic);
-            cmd.Parameters.AddWithValue("connection_id", connectionId);
-            cmd.Parameters.AddWithValue("user_id", userId);
-            cmd.Parameters.AddWithValue("node_id", _nodeId);
-            await cmd.ExecuteNonQueryAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "PostgreSQL 토픽 구독 동기화 실패: {Topic} / {ConnectionId}", topic, connectionId);
-        }
+        await PersistRegisterConnectionAsync(
+            op.ConnectionId,
+            op.UserId ?? "unknown",
+            op.DeviceId ?? "unknown",
+            op.DeviceName ?? "unknown",
+            op.Platform,
+            op.NodeId ?? _nodeId,
+            op.ConnectedAt == default ? DateTimeOffset.UtcNow : op.ConnectedAt,
+            ct);
+
+        const string sql = @"
+            INSERT INTO cluster_topic_subscriptions (topic, connection_id, user_id, node_id, subscribed_at)
+            VALUES (@topic, @connection_id, @user_id, @node_id, NOW())
+            ON CONFLICT (topic, connection_id) DO NOTHING;
+        ";
+
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("topic", op.Topic);
+        cmd.Parameters.AddWithValue("connection_id", op.ConnectionId);
+        cmd.Parameters.AddWithValue("user_id", op.UserId ?? "unknown");
+        cmd.Parameters.AddWithValue("node_id", op.NodeId ?? _nodeId);
+        await cmd.ExecuteNonQueryAsync(ct);
+        _roomUserCache.TryRemove(op.Topic, out _);
     }
 
-    private async Task PersistUnsubscribeTopicAsync(string topic, Guid connectionId)
+    private async Task PersistUnsubscribeTopicAsync(string topic, Guid connectionId, CancellationToken ct)
     {
-        try
-        {
-            const string sql = "DELETE FROM cluster_topic_subscriptions WHERE topic = @topic AND connection_id = @connection_id;";
-            await using var cmd = _dataSource.CreateCommand(sql);
-            cmd.Parameters.AddWithValue("topic", topic);
-            cmd.Parameters.AddWithValue("connection_id", connectionId);
-            await cmd.ExecuteNonQueryAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "PostgreSQL 토픽 구독 해제 동기화 실패: {Topic} / {ConnectionId}", topic, connectionId);
-        }
+        const string sql = "DELETE FROM cluster_topic_subscriptions WHERE topic = @topic AND connection_id = @connection_id;";
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("topic", topic);
+        cmd.Parameters.AddWithValue("connection_id", connectionId);
+        await cmd.ExecuteNonQueryAsync(ct);
+        _roomUserCache.TryRemove(topic, out _);
     }
 
-    private async Task PersistUnsubscribeAllTopicsAsync(Guid connectionId)
+    private async Task PersistUnsubscribeAllTopicsAsync(Guid connectionId, CancellationToken ct)
     {
-        try
-        {
-            const string sql = "DELETE FROM cluster_topic_subscriptions WHERE connection_id = @connection_id;";
-            await using var cmd = _dataSource.CreateCommand(sql);
-            cmd.Parameters.AddWithValue("connection_id", connectionId);
-            await cmd.ExecuteNonQueryAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "PostgreSQL 전체 토픽 구독 해제 동기화 실패: {ConnectionId}", connectionId);
-        }
+        const string sql = "DELETE FROM cluster_topic_subscriptions WHERE connection_id = @connection_id;";
+        await using var cmd = _dataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("connection_id", connectionId);
+        await cmd.ExecuteNonQueryAsync(ct);
+        _roomUserCache.Clear();
     }
 
     public async ValueTask DisposeAsync()
     {
+        _opQueue.Writer.TryComplete();
         base.Dispose();
-        //await base.DisposeAsync();
         await _dataSource.DisposeAsync();
     }
 }
