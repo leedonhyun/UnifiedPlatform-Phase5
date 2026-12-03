@@ -30,6 +30,8 @@ public sealed class UnifiedMessageRouter
     private readonly string _nodeId;
 
     private readonly ConcurrentDictionary<string, ActiveRoomCallInfo> _activeRoomCalls = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<long, string>> _roomMsgSenders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, long>> _roomUserReadOffsets = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed record ActiveRoomCallInfo(
         string CallId,
@@ -171,10 +173,27 @@ public sealed class UnifiedMessageRouter
 
             case "ACK_OFFSET":
                 {
-                    if (_offsetStore is not null && msg.LastSeenOffset > 0 && !string.IsNullOrWhiteSpace(msg.Target))
+                    if (msg.LastSeenOffset > 0 && !string.IsNullOrWhiteSpace(msg.Target))
                     {
-                        var deviceCursorGroup = $"device:{session.UserId}:{session.DeviceId}";
-                        await _offsetStore.CommitOffsetAsync(deviceCursorGroup, msg.Target, 0, msg.LastSeenOffset, ct);
+                        if (_offsetStore is not null)
+                        {
+                            var deviceCursorGroup = $"device:{session.UserId}:{session.DeviceId}";
+                            await _offsetStore.CommitOffsetAsync(deviceCursorGroup, msg.Target, 0, msg.LastSeenOffset, ct);
+                        }
+                    }
+                    break;
+                }
+
+            case "READ_RECEIPT":
+                {
+                    if (msg.LastSeenOffset > 0 && !string.IsNullOrWhiteSpace(msg.Target))
+                    {
+                        if (_offsetStore is not null)
+                        {
+                            var deviceCursorGroup = $"device:{session.UserId}:{session.DeviceId}";
+                            await _offsetStore.CommitOffsetAsync(deviceCursorGroup, msg.Target, 0, msg.LastSeenOffset, ct);
+                        }
+                        await BroadcastReadReceiptAsync(msg.Target, session.UserId, session.DeviceId, msg.LastSeenOffset, ct);
                     }
                     break;
                 }
@@ -192,7 +211,6 @@ public sealed class UnifiedMessageRouter
                         Node: _nodeId,
                         Ts: DateTimeOffset.UtcNow
                     );
-                
                     var rawJson = JsonSerializer.Serialize(outMsg, PlatformJsonContext.Default.OutboundControlMessage);
                     await _backplane.PublishAsync(
                         new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, msg.Target, JsonPayload: rawJson),
@@ -229,8 +247,12 @@ public sealed class UnifiedMessageRouter
                     sw.Stop();
                     _metrics?.RecordChatMessagePersisted(sw.Elapsed.TotalMilliseconds);
 
+                    var msgMap = _roomMsgSenders.GetOrAdd(msg.Target, _ => new ConcurrentDictionary<long, string>());
+                    msgMap[saved.TopicOffset] = session.UserId;
+                    var initialUnread = ComputeUnreadCount(msg.Target, saved.TopicOffset, session.UserId);
+
                     var finalJson = JsonSerializer.Serialize(
-                        outMsg with { Offset = saved.TopicOffset },
+                        outMsg with { Offset = saved.TopicOffset, UnreadCount = initialUnread },
                         PlatformJsonContext.Default.OutboundControlMessage);
 
                     _metrics?.RecordBackplanePublish();
@@ -478,6 +500,68 @@ public sealed class UnifiedMessageRouter
                     JsonPayload: outJson),
                 ct);
         }
+    }
+
+    private int ComputeUnreadCount(string roomId, long messageOffset, string senderUserId)
+    {
+        if (string.IsNullOrWhiteSpace(roomId) || messageOffset <= 0) return 0;
+
+        var subs = _registry.GetTopicSubscribers(roomId);
+        var distinctRoomUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sub in subs)
+        {
+            if (sub.IsOpen && !string.IsNullOrWhiteSpace(sub.Session.UserId))
+            {
+                distinctRoomUsers.Add(sub.Session.UserId);
+            }
+        }
+
+        // 발신자 본인 제외
+        distinctRoomUsers.Remove(senderUserId);
+        if (distinctRoomUsers.Count == 0) return 0;
+
+        int unread = 0;
+        _roomUserReadOffsets.TryGetValue(roomId, out var readMap);
+        foreach (var uid in distinctRoomUsers)
+        {
+            long readUpTo = 0;
+            if (readMap is not null && readMap.TryGetValue(uid, out var off))
+            {
+                readUpTo = off;
+            }
+            if (readUpTo < messageOffset)
+            {
+                unread++;
+            }
+        }
+        return unread;
+    }
+
+    private async ValueTask BroadcastReadReceiptAsync(string roomId, string readerUserId, string readerDeviceId, long readUpToOffset, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(roomId) || readUpToOffset <= 0) return;
+
+        var userMap = _roomUserReadOffsets.GetOrAdd(roomId, _ => new ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase));
+        long updatedOffset = userMap.AddOrUpdate(
+            readerUserId,
+            readUpToOffset,
+            (_, prev) => Math.Max(prev, readUpToOffset));
+
+        var receiptMsg = new OutboundControlMessage(
+            Type: "READ_RECEIPT",
+            Room: roomId,
+            From: readerUserId,
+            DeviceId: readerDeviceId,
+            Node: _nodeId,
+            Offset: updatedOffset,
+            Ts: DateTimeOffset.UtcNow
+        );
+
+        var receiptJson = JsonSerializer.Serialize(receiptMsg, PlatformJsonContext.Default.OutboundControlMessage);
+        _metrics?.RecordBackplanePublish();
+        await _backplane.PublishAsync(
+            new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, roomId, JsonPayload: receiptJson),
+            ct);
     }
 
     private static WebRtcMediaKind ParseMediaKind(string? raw)

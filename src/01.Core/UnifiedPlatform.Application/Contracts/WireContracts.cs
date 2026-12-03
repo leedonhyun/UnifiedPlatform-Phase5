@@ -41,7 +41,8 @@ public sealed record OutboundControlMessage(
     string? CallState = null,
     string? MediaKind = null,
     string? ActiveCallId = null,
-    string? ActiveMediaKind = null
+    string? ActiveMediaKind = null,
+    int? UnreadCount = null
 );
 
 public sealed record BinaryFileMetadata(

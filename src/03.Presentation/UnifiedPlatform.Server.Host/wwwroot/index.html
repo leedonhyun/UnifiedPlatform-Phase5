@@ -15,6 +15,17 @@
     .btn-sm { padding: 4px 10px; font-size: 12px; }
     .live { color: #0b57d0; }
     .clip { color: #7c3aed; background: #f3e8ff; padding: 4px 8px; border-radius: 4px; margin: 4px 0; }
+        .unread-badge {
+      display: inline-block;
+      margin-left: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #d97706;
+      background: #fef3c7;
+      border-radius: 999px;
+      padding: 1px 6px;
+      vertical-align: middle;
+    }
     .typing-bar {
       min-height: 22px;
       font-size: 12px;
@@ -341,6 +352,71 @@
     const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024;
     let ws = null;
     let uploadPaused = false;
+    // 메시지별 읽지 않은 인원 카운트 상태: offset -> { sender: string, count: number, readers: Set<string> }
+    const messageUnreadState = new Map();
+    const roomUserReadUpTo = new Map(); // userId -> highest offset read
+
+    function renderMessageUnreadBadge(offset) {
+      const st = messageUnreadState.get(offset);
+      const badge = document.querySelector(`[data-unread-offset="${offset}"]`);
+      if (!st || !badge) return;
+
+      let unread = st.count;
+      if (unread <= 0) {
+        badge.textContent = "";
+        badge.style.display = "none";
+      } else {
+        badge.textContent = `${unread}`;
+        badge.style.display = "inline-block";
+      }
+    }
+
+    function applyReadReceipt(readerUserId, upToOffset) {
+      if (!readerUserId || !upToOffset) return;
+      const prevUpTo = roomUserReadUpTo.get(readerUserId) || 0;
+      const nextUpTo = Math.max(prevUpTo, upToOffset);
+      roomUserReadUpTo.set(readerUserId, nextUpTo);
+
+      for (const [offset, st] of messageUnreadState.entries()) {
+        if (offset <= nextUpTo && readerUserId !== st.sender && !st.readers.has(readerUserId)) {
+          st.readers.add(readerUserId);
+          st.count = Math.max(0, st.count - 1);
+          renderMessageUnreadBadge(offset);
+        }
+      }
+    }
+
+    let lastSentReadOffset = 0;
+
+    function isWindowActivelyFocused() {
+      return document.visibilityState === "visible" && document.hasFocus();
+    }
+
+    function notifyRoomReadUpTo(roomId, offset, force = false) {
+      if (!ws || ws.readyState !== WebSocket.OPEN || !offset || offset <= 0) return;
+      if (!force && !isWindowActivelyFocused()) return;
+      if (offset <= lastSentReadOffset) return;
+      lastSentReadOffset = offset;
+      sendControlJson({ type: "READ_RECEIPT", target: roomId, lastSeenOffset: offset });
+    }
+
+    function flushPendingReadReceiptOnFocus() {
+      if (!isWindowActivelyFocused()) return;
+      const roomId = roomInput.value.trim() || "room-101";
+      if (lastSeenOffset > lastSentReadOffset) {
+        notifyRoomReadUpTo(roomId, lastSeenOffset, true);
+      }
+    }
+
+    window.addEventListener("focus", flushPendingReadReceiptOnFocus);
+    window.addEventListener("click", flushPendingReadReceiptOnFocus);
+    window.addEventListener("keydown", flushPendingReadReceiptOnFocus);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        flushPendingReadReceiptOnFocus();
+      }
+    });
+
     const typingBar = document.getElementById("typingBar");
     let currentActiveUploadId = null;
 
@@ -715,6 +791,7 @@
     btnResetOffset.onclick = () => {
       const roomId = roomInput.value.trim() || "room-101";
       lastSeenOffset = 0;
+      lastSentReadOffset = 0;
       sessionStorage.removeItem(getOffsetKey(roomId));
       appendLog(`[오프셋 초기화] 다음 접속 시 처음(Offset 0)부터 전체 이력을 복구합니다.`);
     };
@@ -754,6 +831,7 @@
           if (pkt.type === "DEVICE_LIST" && pkt.devices) {
             renderDevices(pkt.devices);
           } else if (pkt.type === "TYPING_START") {
+            if (pkt.room && pkt.room !== roomId) return;
             if (pkt.from === currentUser && pkt.deviceId === deviceId) return;
             activeTypers.set(`${pkt.from}:${pkt.deviceId}`, {
               from: pkt.from,
@@ -762,6 +840,7 @@
             });
             renderTypingBar();
           } else if (pkt.type === "TYPING_STOP") {
+            if (pkt.room && pkt.room !== roomId) return;
             activeTypers.delete(`${pkt.from}:${pkt.deviceId}`);
             renderTypingBar();
           } else if (pkt.type === "FILE_PROGRESS") {
@@ -772,6 +851,7 @@
               if (existing) existing.remove();
               return;
             }
+            if (pkt.room && pkt.room !== roomId) return;
             let card = document.getElementById(domId);
             if (!card) {
               card = document.createElement("div");
@@ -787,8 +867,32 @@
               <div style="font-size:12px;color:#475569;">${upMb} / ${totMb} MB</div>
               <div class="file-prog-bar"><div class="file-prog-fill" style="width:${Math.min(100, p.percent)}%;"></div></div>`;
             chatBox.scrollTop = chatBox.scrollHeight;
+          } else if (pkt.type === "READ_RECEIPT") {
+            if (pkt.room && pkt.room !== roomId) return;
+            applyReadReceipt(pkt.from, pkt.offset || 0);
           } else if (pkt.type === "CHAT") {
-            appendLog(`[#${pkt.offset} @${pkt.node}] <b>${pkt.from}</b> (${pkt.deviceId}): ${pkt.data}`, "live");
+            const msgOffset = pkt.offset || 0;
+            const initialUnread = typeof pkt.unreadCount === "number" ? pkt.unreadCount : 0;
+            if (msgOffset > 0) {
+              let effectiveUnread = initialUnread;
+              const readers = new Set();
+              for (const [uid, rOff] of roomUserReadUpTo.entries()) {
+                if (uid !== pkt.from && rOff >= msgOffset) {
+                  readers.add(uid);
+                  effectiveUnread = Math.max(0, effectiveUnread - 1);
+                }
+              }
+              messageUnreadState.set(msgOffset, { sender: pkt.from, count: effectiveUnread, readers });
+              const badgeHtml = effectiveUnread > 0
+                ? `<span class="unread-badge" data-unread-offset="${msgOffset}">${effectiveUnread}</span>`
+                : `<span class="unread-badge" data-unread-offset="${msgOffset}" style="display:none;"></span>`;
+              appendLog(`[#${msgOffset} @${pkt.node}] <b>${pkt.from}</b> (${pkt.deviceId}): ${pkt.data}${badgeHtml}`, "live");
+              if (pkt.from !== currentUser && isWindowActivelyFocused()) {
+                notifyRoomReadUpTo(roomId, lastSeenOffset);
+              }
+            } else {
+              appendLog(`[#${msgOffset} @${pkt.node}] <b>${pkt.from}</b> (${pkt.deviceId}): ${pkt.data}`, "live");
+            }
           } else if (pkt.type === "CLIPBOARD") {
             appendLog(`[클립보드 #${pkt.offset} @${pkt.node}] (${pkt.deviceId}): <code>${pkt.data}</code>`, "clip");
           } else if (pkt.type === "FILE_LINK") {
@@ -898,7 +1002,7 @@
         }
       };
 
-      ws.onclose = () => { activeTypers.clear(); renderTypingBar(); appendLog("[연결 종료] 재접속 시 커밋된 오프셋 이후 누락 메시지를 자동 동기화합니다."); };
+      ws.onclose = () => { lastSentReadOffset = 0; activeTypers.clear(); renderTypingBar(); appendLog("[연결 종료] 재접속 시 커밋된 오프셋 이후 누락 메시지를 자동 동기화합니다."); };
     };
 
     btnSend.onclick = () => {
