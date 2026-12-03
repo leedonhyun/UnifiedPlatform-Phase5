@@ -71,6 +71,7 @@ public sealed class ResumableUploadService
             ExpectedFileSha256: expectedSha);
 
         await _sessionStore.SaveSessionAsync(session, ct);
+        await PublishProgressAsync(session, "STARTED", ct);
 
         return ToStatusResponse(session);
     }
@@ -180,11 +181,13 @@ public sealed class ResumableUploadService
             await _backplane.PublishAsync(
                 new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, updatedSession.RoomId, JsonPayload: finalJson),
                 ct);
+            await PublishProgressAsync(updatedSession with { ExpectedFileSha256 = verifiedFileSha256 }, "COMPLETED", ct);
 
             return ToStatusResponse(updatedSession, downloadUrl, saved.TopicOffset, verifiedFileSha256);
         }
 
         await _sessionStore.SaveSessionAsync(updatedSession, ct);
+        await PublishProgressAsync(updatedSession, "UPLOADING", ct);
         return ToStatusResponse(updatedSession);
     }
 
@@ -199,6 +202,46 @@ public sealed class ResumableUploadService
         if (file is null) return null;
 
         return (session, file);
+    }
+
+    private async ValueTask PublishProgressAsync(FileUploadSession session, string state, CancellationToken ct)
+    {
+        var pct = session.TotalSize > 0
+            ? Math.Round(Math.Clamp((double)session.UploadedBytes / session.TotalSize * 100.0, 0.0, 100.0), 1)
+            : 0.0;
+
+        var progressPayload = JsonSerializer.Serialize(
+            new FileUploadProgressPayload(
+                UploadId: session.UploadId,
+                FileName: session.OriginalFileName,
+                TotalSize: session.TotalSize,
+                UploadedBytes: session.UploadedBytes,
+                Percent: pct,
+                StorageProvider: _storage.ProviderName,
+                State: state,
+                Sha256: session.ExpectedFileSha256),
+            PlatformJsonContext.Default.FileUploadProgressPayload);
+
+        var msg = new OutboundControlMessage(
+            Type: "FILE_PROGRESS",
+            Room: session.RoomId,
+            From: session.UserId,
+            DeviceId: session.DeviceId,
+            Node: _nodeId,
+            Data: progressPayload,
+            Ts: DateTimeOffset.UtcNow);
+
+        var json = JsonSerializer.Serialize(msg, PlatformJsonContext.Default.OutboundControlMessage);
+        await _backplane.PublishAsync(
+            new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, session.RoomId, JsonPayload: json),
+            ct);
+    }
+
+    public async ValueTask NotifyUploadStateAsync(string uploadId, string state, CancellationToken ct = default)
+    {
+        var session = await _sessionStore.GetSessionAsync(uploadId, ct);
+        if (session is null) return;
+        await PublishProgressAsync(session, state, ct);
     }
 
     private ResumableUploadStatusResponse ToStatusResponse(

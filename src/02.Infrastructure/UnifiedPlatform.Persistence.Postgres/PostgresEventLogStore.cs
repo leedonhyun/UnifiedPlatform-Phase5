@@ -14,7 +14,7 @@ namespace UnifiedPlatform.Persistence.Postgres;
 /// <summary>
 /// PostgreSQL 기반 영속 이벤트 로그 저장소 + 비동기 COPY 바이너리 배치 워커 + 청크 업로드 세션 저장소
 /// </summary>
-public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, IOffsetCommitStore, IUploadSessionStore, IAsyncDisposable
+public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, IOffsetCommitStore, IUploadSessionStore, IPersistenceQueueMetrics, IAsyncDisposable
 {
     private readonly NpgsqlDataSource _dataSource;
     private readonly ILogger<PostgresEventLogStore> _logger;
@@ -22,6 +22,8 @@ public sealed class PostgresEventLogStore : BackgroundService, IEventLogStore, I
     private readonly ConcurrentDictionary<string, long> _topicOffsets = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _initLocks = new();
     private long _globalSequence;
+
+    public int PendingWriteQueueCount => _writeQueue.Reader.CanCount ? _writeQueue.Reader.Count : 0;
 
     public PostgresEventLogStore(string connectionString, ILogger<PostgresEventLogStore> logger)
     {

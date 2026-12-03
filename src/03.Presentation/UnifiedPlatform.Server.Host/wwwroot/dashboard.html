@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>UnifiedPlatform Real-Time Operations Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel-border: #1f2937;
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+  }
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 20px;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+    margin-bottom: 18px;
+  }
+  .title-wrap h1 {
+    margin: 0 0 6px 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .meta-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .badge {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: #1e293b;
+    color: #cbd5e1;
+    border: 1px solid #334155;
+  }
+  .badge.live {
+    background: rgba(52, 211, 153, 0.14);
+    color: var(--green);
+    border-color: rgba(52, 211, 153, 0.4);
+    font-weight: 600;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+  }
+  select, button, a.nav-btn {
+    background: #1e293b;
+    color: var(--text);
+    border: 1px solid #334155;
+    padding: 6px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    text-decoration: none;
+  }
+  button:hover, a.nav-btn:hover { background: #334155; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .card-label {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 8px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .card-value {
+    font-size: 28px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 6px;
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .chart-panel {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .chart-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 0 0 12px 0;
+    display: flex;
+    justify-content: space-between;
+    color: #e5e7eb;
+  }
+  canvas {
+    width: 100%;
+    height: 190px;
+    display: block;
+    background: #090e1a;
+    border-radius: 8px;
+    border: 1px solid #1e293b;
+  }
+  .details-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  td {
+    padding: 8px 4px;
+    border-bottom: 1px solid #1f2937;
+    font-variant-numeric: tabular-nums;
+  }
+  td:first-child { color: var(--muted); }
+  td:last-child { text-align: right; font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="title-wrap">
+      <h1>UnifiedPlatform 실시간 서버 상태 대시보드</h1>
+      <div class="meta-badges">
+        <span class="badge live" id="statusBadge">● 연결 대기중</span>
+        <span class="badge" id="nodeBadge">Node: -</span>
+        <span class="badge" id="providerBadge">Persistence: - | Backplane: - | Storage: -</span>
+        <span class="badge" id="uptimeBadge">Uptime: 0s</span>
+      </div>
+    </div>
+    <div class="controls">
+      <a class="nav-btn" href="/index.html">클라이언트 허브</a>
+      <label for="intervalSel">갱신 주기:</label>
+      <select id="intervalSel">
+        <option value="1000" selected>1초</option>
+        <option value="2000">2초</option>
+        <option value="5000">5초</option>
+      </select>
+      <button id="toggleBtn">일시정지</button>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="card">
+      <div class="card-label"><span>활성 동시 접속 (Sessions)</span><span style="color:var(--accent)">WS</span></div>
+      <div class="card-value" style="color:var(--accent)" id="kpiConn">0</div>
+      <div class="card-sub" id="kpiConnSub">최고(Peak): 0 | 누적 접속: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-label"><span>활성 룸 / 구독 수</span><span style="color:var(--purple)">ROOMS</span></div>
+      <div class="card-value" style="color:var(--purple)" id="kpiRooms">0</div>
+      <div class="card-sub" id="kpiSubsSub">총 토픽 구독: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-label"><span>메시지 처리량 (Throughput)</span><span style="color:var(--green)">MSG/S</span></div>
+      <div class="card-value" style="color:var(--green)" id="kpiThroughput">0 / s</div>
+      <div class="card-sub" id="kpiThroughputSub">송신 프레임: 0 / s | 대역폭: 0 Mbps</div>
+    </div>
+    <div class="card">
+      <div class="card-label"><span>DB 영속화 지연 / 대기 큐</span><span style="color:var(--amber)">POSTGRES</span></div>
+      <div class="card-value" style="color:var(--amber)" id="kpiPersist">0.00 ms</div>
+      <div class="card-sub" id="kpiPersistSub">대기 큐: 0 | 누적 저장: 0건</div>
+    </div>
+    <div class="card">
+      <div class="card-label"><span>프로세스 CPU / 메모리</span><span style="color:var(--rose)">HOST</span></div>
+      <div class="card-value" style="color:var(--rose)" id="kpiCpu">0.0 %</div>
+      <div class="card-sub" id="kpiMemSub">Working Set: 0 MB | Heap: 0 MB</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="chart-panel">
+      <div class="chart-title">
+        <span>동시 접속자 수 추이 (최근 90초)</span>
+        <span id="chartConnLegend" style="color:var(--accent)">0</span>
+      </div>
+      <canvas id="chartConn" width="600" height="190"></canvas>
+    </div>
+    <div class="chart-panel">
+      <div class="chart-title">
+        <span>초당 수신 메시지 &amp; 송신 프레임 추이</span>
+        <span id="chartMsgLegend" style="color:var(--green)">0 / 0</span>
+      </div>
+      <canvas id="chartMsg" width="600" height="190"></canvas>
+    </div>
+  </div>
+
+  <div class="details-grid">
+    <div class="card">
+      <div class="chart-title"><span>백플레인 &amp; 누적 트래픽 상세</span></div>
+      <table>
+        <tr><td>백플레인 발행(Publish) 누적</td><td id="detBpPub">0</td></tr>
+        <tr><td>백플레인 수신(Dispatch) 누적</td><td id="detBpRecv">0</td></tr>
+        <tr><td>누적 수신 프레임 / 바이트</td><td id="detInTotal">0 / 0 MB</td></tr>
+        <tr><td>누적 송신 프레임 / 바이트</td><td id="detOutTotal">0 / 0 MB</td></tr>
+        <tr><td>누적 연결 해제 / 처리 오류</td><td id="detDiscErr">0 / 0</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <div class="chart-title"><span>.NET 런타임 GC &amp; 스레드풀 상태</span></div>
+      <table>
+        <tr><td>런타임 버전</td><td id="detRuntime">-</td></tr>
+        <tr><td>GC 수집 횟수 (Gen0 / Gen1 / Gen2)</td><td id="detGc">0 / 0 / 0</td></tr>
+        <tr><td>사용 중 Worker Threads</td><td id="detWorker">0</td></tr>
+        <tr><td>사용 중 IOCP Threads</td><td id="detIocp">0</td></tr>
+        <tr><td>서버 시작 시각 (UTC)</td><td id="detStarted">-</td></tr>
+      </table>
+    </div>
+  </div>
+
+<script>
+  let timerId = null;
+  let paused = false;
+
+  const fmtNum = (n) => Number(n || 0).toLocaleString('ko-KR');
+  const fmtBytesMb = (b) => (Number(b || 0) / (1024 * 1024)).toFixed(2) + ' MB';
+
+  function formatUptime(sec) {
+    sec = Number(sec || 0);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return `${h}h ${m}m ${s}s`;
+  }
+
+  function drawLineChart(canvasId, seriesList) {
+    const canvas = document.getElementById(canvasId);
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width;
+    const h = canvas.height;
+    const padL = 52, padR = 14, padT = 14, padB = 22;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    ctx.clearRect(0, 0, w, h);
+
+    let maxVal = 1;
+    for (const s of seriesList) {
+      for (const v of s.data) {
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    maxVal = Math.ceil(maxVal * 1.15);
+
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#64748b';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right';
+
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (plotH * i) / 4;
+      const val = Math.round(maxVal * (1 - i / 4));
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+      ctx.stroke();
+      ctx.fillText(fmtNum(val), padL - 6, y + 4);
+    }
+
+    for (const s of seriesList) {
+      const arr = s.data;
+      if (!arr || arr.length < 2) continue;
+
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      arr.forEach((v, idx) => {
+        const x = padL + (plotW * idx) / Math.max(1, arr.length - 1);
+        const y = padT + plotH - (v / maxVal) * plotH;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+  }
+
+  async function fetchSnapshot() {
+    try {
+      const res = await fetch('/api/ops/dashboard', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const d = await res.json();
+
+      document.getElementById('statusBadge').textContent = '● 실시간 수신중';
+      document.getElementById('statusBadge').style.color = '#34d399';
+      document.getElementById('nodeBadge').textContent = `Node: ${d.nodeId} (:${d.port})`;
+      document.getElementById('providerBadge').textContent =
+        `Persistence: ${d.persistenceProvider} | Backplane: ${d.backplaneProvider} | Storage: ${d.storageProvider}`;
+      document.getElementById('uptimeBadge').textContent = `Uptime: ${formatUptime(d.uptimeSeconds)}`;
+
+      document.getElementById('kpiConn').textContent = fmtNum(d.activeConnections);
+      document.getElementById('kpiConnSub').textContent =
+        `최고(Peak): ${fmtNum(d.peakConnections)} | 누적 접속: ${fmtNum(d.totalConnectedEver)}`;
+
+      document.getElementById('kpiRooms').textContent = fmtNum(d.activeRooms);
+      document.getElementById('kpiSubsSub').textContent = `총 토픽 구독: ${fmtNum(d.totalSubscriptions)}`;
+
+      document.getElementById('kpiThroughput').textContent = `${fmtNum(d.inboundMsgsPerSec)} / s`;
+      document.getElementById('kpiThroughputSub').textContent =
+        `송신 프레임: ${fmtNum(d.outboundFramesPerSec)} / s | 대역폭: ${d.inboundMbps} / ${d.outboundMbps} Mbps`;
+
+      document.getElementById('kpiPersist').textContent = `${Number(d.persistAvgMs || 0).toFixed(2)} ms`;
+      document.getElementById('kpiPersistSub').textContent =
+        `대기 큐: ${fmtNum(d.pendingWriteQueue)} | 누적 저장: ${fmtNum(d.totalChatPersisted)}건`;
+
+      document.getElementById('kpiCpu').textContent = `${Number(d.cpuPercent || 0).toFixed(1)} %`;
+      document.getElementById('kpiMemSub').textContent =
+        `Working Set: ${Number(d.workingSetMb || 0).toFixed(1)} MB | Heap: ${Number(d.managedHeapMb || 0).toFixed(1)} MB`;
+
+      document.getElementById('detBpPub').textContent = fmtNum(d.totalBackplanePublished);
+      document.getElementById('detBpRecv').textContent = fmtNum(d.totalBackplaneReceived);
+      document.getElementById('detInTotal').textContent =
+        `${fmtNum(d.totalInboundFrames)} / ${fmtBytesMb(d.totalInboundBytes)}`;
+      document.getElementById('detOutTotal').textContent =
+        `${fmtNum(d.totalOutboundFrames)} / ${fmtBytesMb(d.totalOutboundBytes)}`;
+      document.getElementById('detDiscErr').textContent =
+        `${fmtNum(d.totalDisconnectedEver)} / ${fmtNum(d.totalErrors)}`;
+
+      document.getElementById('detRuntime').textContent = d.runtime;
+      document.getElementById('detGc').textContent =
+        `${d.gen0Collections} / ${d.gen1Collections} / ${d.gen2Collections}`;
+      document.getElementById('detWorker').textContent = fmtNum(d.threadPoolWorkerThreads);
+      document.getElementById('detIocp').textContent = fmtNum(d.threadPoolCompletionPortThreads);
+      document.getElementById('detStarted').textContent = new Date(d.startedAt).toISOString();
+
+      const hist = d.history || [];
+      document.getElementById('chartConnLegend').textContent = `현재 ${fmtNum(d.activeConnections)}명`;
+      document.getElementById('chartMsgLegend').textContent =
+        `수신 ${fmtNum(d.inboundMsgsPerSec)}/s · 송신 ${fmtNum(d.outboundFramesPerSec)}/s`;
+
+      drawLineChart('chartConn', [
+        { color: '#38bdf8', data: hist.map(p => p.activeConnections) }
+      ]);
+      drawLineChart('chartMsg', [
+        { color: '#34d399', data: hist.map(p => p.inboundMsgsPerSec) },
+        { color: '#a78bfa', data: hist.map(p => p.outboundFramesPerSec) }
+      ]);
+    } catch (err) {
+      document.getElementById('statusBadge').textContent = '● 연결 오류 (' + err.message + ')';
+      document.getElementById('statusBadge').style.color = '#fb7185';
+    }
+  }
+
+  function startLoop() {
+    if (timerId) clearInterval(timerId);
+    const ms = Number(document.getElementById('intervalSel').value || 1000);
+    fetchSnapshot();
+    timerId = setInterval(() => {
+      if (!paused) fetchSnapshot();
+    }, ms);
+  }
+
+  document.getElementById('intervalSel').addEventListener('change', startLoop);
+  document.getElementById('toggleBtn').addEventListener('click', (e) => {
+    paused = !paused;
+    e.target.textContent = paused ? '재개' : '일시정지';
+  });
+
+  startLoop();
+</script>
+</body>
+</html>

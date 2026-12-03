@@ -31,6 +31,31 @@ public interface IConnectionRegistry
 
     IReadOnlyCollection<IClientConnection> GetTopicSubscribers(string topic);
     int TotalLocalConnections { get; }
+    int TotalActiveRooms { get; }
+    long TotalTopicSubscriptions { get; }
+}
+
+/// <summary>
+/// 실시간 서버 운영 메트릭 수집 포트 (부하 테스트 오버헤드 최소화를 위한 Lock-Free 원자 카운터 기반)
+/// </summary>
+public interface IServerMetricsCollector
+{
+    void RecordConnectionOpened();
+    void RecordConnectionClosed();
+    void RecordInboundFrame(FrameChannelType channel, int payloadBytes);
+    void RecordOutboundDispatch(int recipientCount, int payloadBytes);
+    void RecordChatMessagePersisted(double latencyMs);
+    void RecordBackplanePublish();
+    void RecordBackplaneReceived();
+    void RecordError();
+}
+
+/// <summary>
+/// 영속성 배치 라이터 대기 큐 상태 조회용 선택적 포트
+/// </summary>
+public interface IPersistenceQueueMetrics
+{
+    int PendingWriteQueueCount { get; }
 }
 
 /// <summary>

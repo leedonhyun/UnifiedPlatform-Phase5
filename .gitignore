@@ -486,3 +486,4 @@ $RECYCLE.BIN/
 # Vim temporary swap files
 *.swp
 src/03.Presentation/UnifiedPlatform.Server.Host/appsettings.json
+*.bak

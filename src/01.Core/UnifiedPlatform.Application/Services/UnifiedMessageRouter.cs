@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using UnifiedPlatform.Application.Abstractions;
@@ -25,9 +26,9 @@ public sealed class UnifiedMessageRouter
     private readonly IEventLogStore _eventStore;
     private readonly IOffsetCommitStore? _offsetStore;
     private readonly IWebRtcCallSessionStore? _callStore;
+    private readonly IServerMetricsCollector? _metrics;
     private readonly string _nodeId;
 
-    // 방(RoomId)별 현재 진행 중인 통화/화면 공유 세션 정보 (중간 입장자 자동 초대용)
     private readonly ConcurrentDictionary<string, ActiveRoomCallInfo> _activeRoomCalls = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed record ActiveRoomCallInfo(
@@ -45,13 +46,15 @@ public sealed class UnifiedMessageRouter
         IEventLogStore eventStore,
         string nodeId,
         IOffsetCommitStore? offsetStore = null,
-        IWebRtcCallSessionStore? callStore = null)
+        IWebRtcCallSessionStore? callStore = null,
+        IServerMetricsCollector? metrics = null)
     {
         _registry = registry;
         _backplane = backplane;
         _eventStore = eventStore;
         _offsetStore = offsetStore;
         _callStore = callStore;
+        _metrics = metrics;
         _nodeId = nodeId;
 
         _backplane.BindLocalDispatcher(DispatchFromBackplaneAsync);
@@ -63,23 +66,32 @@ public sealed class UnifiedMessageRouter
         ReadOnlySequence<byte> payload,
         CancellationToken ct = default)
     {
-        switch (channel)
+        _metrics?.RecordInboundFrame(channel, (int)payload.Length);
+
+        try
         {
-            case FrameChannelType.ControlAndChat:
-                await HandleControlAndChatAsync(sender, payload, ct);
-                break;
+            switch (channel)
+            {
+                case FrameChannelType.ControlAndChat:
+                    await HandleControlAndChatAsync(sender, payload, ct);
+                    break;
 
-            case FrameChannelType.FastBinaryRelay:
-                await HandleFastBinaryRelayAsync(sender, payload, ct);
-                break;
+                case FrameChannelType.FastBinaryRelay:
+                    await HandleFastBinaryRelayAsync(sender, payload, ct);
+                    break;
 
-            case FrameChannelType.WebRtcSignaling:
-                await HandleWebRtcSignalingAsync(sender, payload, ct);
-                break;
+                case FrameChannelType.WebRtcSignaling:
+                    await HandleWebRtcSignalingAsync(sender, payload, ct);
+                    break;
 
-            case FrameChannelType.MessageQueueStream:
-                // Phase 5에서 컨슈머 그룹 FETCH/ACK 핸들러 확장 지점
-                break;
+                case FrameChannelType.MessageQueueStream:
+                    break;
+            }
+        }
+        catch
+        {
+            _metrics?.RecordError();
+            throw;
         }
     }
 
@@ -119,15 +131,16 @@ public sealed class UnifiedMessageRouter
 
                     foreach (var ev in missedEvents)
                     {
+                        var evBytes = Encoding.UTF8.GetBytes(ev.PayloadJson);
                         await sender.EnqueueFrameAsync(
                             FrameChannelType.ControlAndChat,
-                            Encoding.UTF8.GetBytes(ev.PayloadJson),
+                            evBytes,
                             ct);
+                        _metrics?.RecordOutboundDispatch(1, evBytes.Length);
                     }
 
                     await PushActiveDevicesToUserAsync(session.UserId, ct);
 
-                    // 방(Room)에 이미 진행 중인 WebRTC 통화/화면 공유가 있다면 새로 입장한 클라이언트에게 0x03으로 현재 활성 통화 정보를 안내
                     if (!string.IsNullOrWhiteSpace(msg.Target) &&
                         _activeRoomCalls.TryGetValue(msg.Target, out var activeCall))
                     {
@@ -150,6 +163,7 @@ public sealed class UnifiedMessageRouter
                             var inviteBytes = Encoding.UTF8.GetBytes(
                                 JsonSerializer.Serialize(activeInvite, PlatformJsonContext.Default.OutboundControlMessage));
                             await sender.EnqueueFrameAsync(FrameChannelType.WebRtcSignaling, inviteBytes, ct);
+                            _metrics?.RecordOutboundDispatch(1, inviteBytes.Length);
                         }
                     }
                     break;
@@ -162,6 +176,38 @@ public sealed class UnifiedMessageRouter
                         var deviceCursorGroup = $"device:{session.UserId}:{session.DeviceId}";
                         await _offsetStore.CommitOffsetAsync(deviceCursorGroup, msg.Target, 0, msg.LastSeenOffset, ct);
                     }
+                    break;
+                }
+
+            case "TYPING_START":
+            case "TYPING_STOP":
+                {
+                    if (string.IsNullOrWhiteSpace(msg.Target)) break;
+                    var outMsg = new OutboundControlMessage(
+                        Type: msg.Type.ToUpperInvariant(),
+                        Room: msg.Target,
+                        From: session.UserId,
+                        DeviceId: session.DeviceId,
+                        Node: _nodeId,
+                        Ts: DateTimeOffset.UtcNow
+                    );
+                    var stopTypingMsg = new OutboundControlMessage(
+                        Type: "TYPING_STOP",
+                        Room: msg.Target,
+                        From: session.UserId,
+                        DeviceId: session.DeviceId,
+                        Node: _nodeId,
+                        Ts: DateTimeOffset.UtcNow
+                    );
+                    var stopTypingJson = JsonSerializer.Serialize(stopTypingMsg, PlatformJsonContext.Default.OutboundControlMessage);
+                    await _backplane.PublishAsync(
+                        new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, msg.Target, JsonPayload: stopTypingJson),
+                        ct);
+
+                    var rawJson = JsonSerializer.Serialize(outMsg, PlatformJsonContext.Default.OutboundControlMessage);
+                    await _backplane.PublishAsync(
+                        new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, msg.Target, JsonPayload: rawJson),
+                        ct);
                     break;
                 }
 
@@ -181,6 +227,7 @@ public sealed class UnifiedMessageRouter
 
                     var rawJson = JsonSerializer.Serialize(outMsg, PlatformJsonContext.Default.OutboundControlMessage);
 
+                    var sw = Stopwatch.StartNew();
                     var saved = await _eventStore.AppendEventAsync(
                         topic: msg.Target,
                         partitionId: 0,
@@ -190,11 +237,14 @@ public sealed class UnifiedMessageRouter
                         nodeId: _nodeId,
                         payloadJson: rawJson,
                         ct: ct);
+                    sw.Stop();
+                    _metrics?.RecordChatMessagePersisted(sw.Elapsed.TotalMilliseconds);
 
                     var finalJson = JsonSerializer.Serialize(
                         outMsg with { Offset = saved.TopicOffset },
                         PlatformJsonContext.Default.OutboundControlMessage);
 
+                    _metrics?.RecordBackplanePublish();
                     await _backplane.PublishAsync(
                         new ClusterEnvelope(_nodeId, ClusterEnvelopeKind.TopicBroadcast, msg.Target, JsonPayload: finalJson),
                         ct);
@@ -213,6 +263,7 @@ public sealed class UnifiedMessageRouter
                     );
                     var rawJson = JsonSerializer.Serialize(outMsg, PlatformJsonContext.Default.OutboundControlMessage);
 
+                    _metrics?.RecordBackplanePublish();
                     await _backplane.PublishAsync(
                         new ClusterEnvelope(
                             _nodeId,
@@ -255,6 +306,7 @@ public sealed class UnifiedMessageRouter
             return;
         }
 
+        _metrics?.RecordBackplanePublish();
         await _backplane.PublishAsync(
             new ClusterEnvelope(
                 _nodeId,
@@ -288,6 +340,7 @@ public sealed class UnifiedMessageRouter
             JsonSerializer.Serialize(controlMsg, PlatformJsonContext.Default.OutboundControlMessage));
 
         await sender.EnqueueFrameAsync(FrameChannelType.ControlAndChat, bytes, ct);
+        _metrics?.RecordOutboundDispatch(1, bytes.Length);
     }
 
     private async ValueTask HandleWebRtcSignalingAsync(
@@ -380,7 +433,7 @@ public sealed class UnifiedMessageRouter
                     await _callStore.UpsertAsync(baseSession with
                     {
                         State = WebRtcCallState.Connected,
-                        UpdatedAt= now
+                        UpdatedAt = now
                     }, ct);
                     break;
 
@@ -391,8 +444,8 @@ public sealed class UnifiedMessageRouter
                         await _callStore.UpsertAsync(existing with
                         {
                             State = WebRtcCallState.Ended,
-                            UpdatedAt= now,
-                            EndReason= msg.Reason ?? signalType
+                            UpdatedAt = now,
+                            EndReason = msg.Reason ?? signalType
                         }, ct);
                     }
                     break;
@@ -414,6 +467,7 @@ public sealed class UnifiedMessageRouter
 
         var outJson = JsonSerializer.Serialize(signalOut, PlatformJsonContext.Default.OutboundControlMessage);
 
+        _metrics?.RecordBackplanePublish();
         if (!string.IsNullOrWhiteSpace(msg.TargetUserId))
         {
             await _backplane.PublishAsync(
@@ -471,28 +525,35 @@ public sealed class UnifiedMessageRouter
         {
             await conn.EnqueueFrameAsync(FrameChannelType.ControlAndChat, bytes, ct);
         }
+        _metrics?.RecordOutboundDispatch(conns.Count, bytes.Length);
     }
 
     private async ValueTask DispatchFromBackplaneAsync(ClusterEnvelope env, CancellationToken ct)
     {
+        _metrics?.RecordBackplaneReceived();
+
         switch (env.Kind)
         {
             case ClusterEnvelopeKind.TopicBroadcast:
                 if (env.JsonPayload is null) return;
                 var chatBytes = Encoding.UTF8.GetBytes(env.JsonPayload);
-                foreach (var sub in _registry.GetTopicSubscribers(env.TargetKey))
+                var topicSubs = _registry.GetTopicSubscribers(env.TargetKey);
+                foreach (var sub in topicSubs)
                 {
                     await sub.EnqueueFrameAsync(FrameChannelType.ControlAndChat, chatBytes, ct);
                 }
+                _metrics?.RecordOutboundDispatch(topicSubs.Count, chatBytes.Length);
                 break;
 
             case ClusterEnvelopeKind.UserAllDevicesPush:
                 if (env.JsonPayload is null) return;
                 var userBytes = Encoding.UTF8.GetBytes(env.JsonPayload);
-                foreach (var dev in _registry.GetUserConnections(env.TargetKey))
+                var userDevs = _registry.GetUserConnections(env.TargetKey);
+                foreach (var dev in userDevs)
                 {
                     await dev.EnqueueFrameAsync(FrameChannelType.ControlAndChat, userBytes, ct);
                 }
+                _metrics?.RecordOutboundDispatch(userDevs.Count, userBytes.Length);
                 break;
 
             case ClusterEnvelopeKind.TargetDeviceDirect:
@@ -502,21 +563,28 @@ public sealed class UnifiedMessageRouter
                 {
                     var targetDev = _registry.GetDeviceConnection(env.TargetKey, env.SubTargetDeviceId);
                     if (targetDev is not null)
+                    {
                         await targetDev.EnqueueFrameAsync(FrameChannelType.ControlAndChat, directBytes, ct);
+                        _metrics?.RecordOutboundDispatch(1, directBytes.Length);
+                    }
                 }
                 else
                 {
-                    foreach (var dev in _registry.GetUserConnections(env.TargetKey))
+                    var allUserDevs = _registry.GetUserConnections(env.TargetKey);
+                    foreach (var dev in allUserDevs)
                         await dev.EnqueueFrameAsync(FrameChannelType.ControlAndChat, directBytes, ct);
+                    _metrics?.RecordOutboundDispatch(allUserDevs.Count, directBytes.Length);
                 }
                 break;
 
             case ClusterEnvelopeKind.SmallBinaryRelay:
                 if (env.BinaryPayload is null) return;
-                foreach (var sub in _registry.GetTopicSubscribers(env.TargetKey))
+                var binSubs = _registry.GetTopicSubscribers(env.TargetKey);
+                foreach (var sub in binSubs)
                 {
                     await sub.EnqueueFrameAsync(FrameChannelType.FastBinaryRelay, env.BinaryPayload, ct);
                 }
+                _metrics?.RecordOutboundDispatch(binSubs.Count, env.BinaryPayload.Length);
                 break;
 
             case ClusterEnvelopeKind.WebRtcSignal:
@@ -526,22 +594,29 @@ public sealed class UnifiedMessageRouter
                 {
                     var targetDev = _registry.GetDeviceConnection(env.TargetKey, env.SubTargetDeviceId);
                     if (targetDev is not null)
+                    {
                         await targetDev.EnqueueFrameAsync(FrameChannelType.WebRtcSignaling, sigBytes, ct);
+                        _metrics?.RecordOutboundDispatch(1, sigBytes.Length);
+                    }
                 }
                 else
                 {
-                    foreach (var dev in _registry.GetUserConnections(env.TargetKey))
+                    var sigDevs = _registry.GetUserConnections(env.TargetKey);
+                    foreach (var dev in sigDevs)
                         await dev.EnqueueFrameAsync(FrameChannelType.WebRtcSignaling, sigBytes, ct);
+                    _metrics?.RecordOutboundDispatch(sigDevs.Count, sigBytes.Length);
                 }
                 break;
 
             case ClusterEnvelopeKind.TopicWebRtcBroadcast:
                 if (env.JsonPayload is null) return;
                 var roomSigBytes = Encoding.UTF8.GetBytes(env.JsonPayload);
-                foreach (var sub in _registry.GetTopicSubscribers(env.TargetKey))
+                var roomSigSubs = _registry.GetTopicSubscribers(env.TargetKey);
+                foreach (var sub in roomSigSubs)
                 {
                     await sub.EnqueueFrameAsync(FrameChannelType.WebRtcSignaling, roomSigBytes, ct);
                 }
+                _metrics?.RecordOutboundDispatch(roomSigSubs.Count, roomSigBytes.Length);
                 break;
         }
     }

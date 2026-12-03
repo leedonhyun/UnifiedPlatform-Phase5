@@ -20,6 +20,7 @@ ThreadPool.SetMinThreads(workerThreads: 500, completionPortThreads: 500);
 
 var nodeId = builder.Configuration["NodeId"] ?? Environment.MachineName;
 var port = builder.Configuration.GetValue<int?>("Port") ?? 5001;
+var verboseSessionLogs = builder.Configuration.GetValue("Logging:VerboseSessionLogs", false);
 
 builder.WebHost.ConfigureKestrel(options =>
 {
@@ -44,6 +45,7 @@ if (persistenceProvider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
     builder.Services.AddSingleton<IEventLogStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddSingleton<IOffsetCommitStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddSingleton<IUploadSessionStore>(sp => sp.GetRequiredService<PostgresEventLogStore>());
+    builder.Services.AddSingleton<IPersistenceQueueMetrics>(sp => sp.GetRequiredService<PostgresEventLogStore>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<PostgresEventLogStore>());
 }
 else
@@ -104,15 +106,27 @@ builder.Services.AddSingleton<ITurnCredentialProvider>(
     new HmacTurnCredentialProvider(new TurnServerOptions(stunUrls, turnUrls, turnSecret, turnTtl)));
 builder.Services.AddSingleton<IWebRtcCallSessionStore, InMemoryWebRtcCallSessionStore>();
 
-// 5. Core Services DI 조립
+// 5. Core Services & Real-Time Operations Dashboard DI 조립
 builder.Services.AddSingleton<IConnectionRegistry, InMemoryConnectionRegistry>();
+builder.Services.AddSingleton(sp => new ServerMetricsService(
+    sp.GetRequiredService<IConnectionRegistry>(),
+    nodeId,
+    port,
+    persistenceProvider,
+    backplaneProvider,
+    storageProvider,
+    sp.GetService<IPersistenceQueueMetrics>()));
+builder.Services.AddSingleton<IServerMetricsCollector>(sp => sp.GetRequiredService<ServerMetricsService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ServerMetricsService>());
+
 builder.Services.AddSingleton(sp => new UnifiedMessageRouter(
     sp.GetRequiredService<IConnectionRegistry>(),
     sp.GetRequiredService<IClusterBackplane>(),
     sp.GetRequiredService<IEventLogStore>(),
     nodeId,
     sp.GetService<IOffsetCommitStore>(),
-    sp.GetService<IWebRtcCallSessionStore>()));
+    sp.GetService<IWebRtcCallSessionStore>(),
+    sp.GetService<IServerMetricsCollector>()));
 
 builder.Services.AddSingleton(sp => new ResumableUploadService(
     sp.GetRequiredService<IFileStorageProvider>(),
@@ -137,7 +151,11 @@ app.UseStaticFiles();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 
 // 1. 다중 디바이스 통합 WebSocket 엔드포인트
-app.Map("/ws/unified", async (HttpContext context, IConnectionRegistry registry, UnifiedMessageRouter router) =>
+app.Map("/ws/unified", async (
+    HttpContext context,
+    IConnectionRegistry registry,
+    UnifiedMessageRouter router,
+    IServerMetricsCollector metrics) =>
 {
     if (!context.WebSockets.IsWebSocketRequest)
     {
@@ -167,12 +185,21 @@ app.Map("/ws/unified", async (HttpContext context, IConnectionRegistry registry,
         NodeId: nodeId,
         ConnectedAt: DateTimeOffset.UtcNow);
 
-    Console.WriteLine($"[Connected] Node={nodeId} | User={userId} | Device={deviceName}({deviceId})");
+    metrics.RecordConnectionOpened();
+    if (verboseSessionLogs)
+        Console.WriteLine($"[Connected] Node={nodeId} | User={userId} | Device={deviceName}({deviceId})");
 
-    var connection = new WebSocketDeviceConnection(webSocket, session);
-    await connection.RunSessionLoopAsync(registry, router, context.RequestAborted);
-
-    Console.WriteLine($"[Disconnected] Node={nodeId} | User={userId} | Device={deviceName}({deviceId})");
+    try
+    {
+        var connection = new WebSocketDeviceConnection(webSocket, session);
+        await connection.RunSessionLoopAsync(registry, router, context.RequestAborted);
+    }
+    finally
+    {
+        metrics.RecordConnectionClosed();
+        if (verboseSessionLogs)
+            Console.WriteLine($"[Disconnected] Node={nodeId} | User={userId} | Device={deviceName}({deviceId})");
+    }
 });
 
 // 2. [Phase 3] 대용량 파일 청크 이어올리기(Resumable Upload + SHA-256 무결성 검증) 엔드포인트
@@ -235,6 +262,18 @@ app.MapPatch("/api/files/resumable/{uploadId}/chunk", async (
     }
 });
 
+app.MapPost("/api/files/resumable/{uploadId}/state", async (
+    string uploadId,
+    HttpRequest request,
+    ResumableUploadService uploadService,
+    CancellationToken ct) =>
+{
+    var state = request.Query["state"].ToString();
+    if (string.IsNullOrWhiteSpace(state)) state = "PAUSED";
+    await uploadService.NotifyUploadStateAsync(uploadId, state.ToUpperInvariant(), ct);
+    return Results.Ok(new { uploadId, state = state.ToUpperInvariant() });
+});
+
 // 3. [Phase 3] 스토리지 추상화 기반 Range 이어받기 다운로드
 app.MapGet("/api/files/download/{uploadId}", async (
     string uploadId,
@@ -267,6 +306,15 @@ app.MapGet("/api/webrtc/calls/{roomId}", async (string roomId, IWebRtcCallSessio
     return Results.Ok(sessions);
 });
 
+// 5. 실시간 서버 상태 모니터링 대시보드 API & 단축 경로
+app.MapGet("/api/ops/dashboard", (ServerMetricsService metricsService) =>
+{
+    var snapshot = metricsService.GetLatestSnapshot();
+    return Results.Json(snapshot, PlatformJsonContext.Default.DashboardSnapshotResponse);
+});
+
+app.MapGet("/dashboard", () => Results.Redirect("/dashboard.html"));
+
 app.MapGet("/health", (IConnectionRegistry reg, IClusterBackplane bp, IFileStorageProvider storage) =>
     Results.Ok(new
     {
@@ -278,12 +326,14 @@ app.MapGet("/health", (IConnectionRegistry reg, IClusterBackplane bp, IFileStora
         persistence = persistenceProvider,
         backplane = bp.ProviderName,
         storage = storage.ProviderName,
-        localConnections = reg.TotalLocalConnections
+        localConnections = reg.TotalLocalConnections,
+        activeRooms = reg.TotalActiveRooms
     }));
 
 Console.WriteLine($"==================================================");
 Console.WriteLine($"[UnifiedPlatform .NET 10 - Phase 4] Node={nodeId} | Port={port}");
 Console.WriteLine($"Persistence={persistenceProvider} | Backplane={backplaneProvider} | Storage={storageProvider}");
+Console.WriteLine($"Dashboard UI: /dashboard.html (API: /api/ops/dashboard)");
 Console.WriteLine($"==================================================");
 
 app.Run();

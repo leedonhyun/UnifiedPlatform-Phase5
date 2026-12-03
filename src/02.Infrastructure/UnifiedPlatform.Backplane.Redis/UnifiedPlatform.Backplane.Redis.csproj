@@ -4,7 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="StackExchange.Redis" Version="2.8.31" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
     <ProjectReference Include="..\..\01.Core\UnifiedPlatform.Application\UnifiedPlatform.Application.csproj" />
   </ItemGroup>
 </Project>

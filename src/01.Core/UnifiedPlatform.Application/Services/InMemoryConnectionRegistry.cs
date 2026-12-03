@@ -15,6 +15,32 @@ public sealed class InMemoryConnectionRegistry : IConnectionRegistry
 
     public int TotalLocalConnections => _byConnectionId.Count;
 
+    public int TotalActiveRooms
+    {
+        get
+        {
+            int count = 0;
+            foreach (var kvp in _topicSubscribers)
+            {
+                if (!kvp.Value.IsEmpty) count++;
+            }
+            return count;
+        }
+    }
+
+    public long TotalTopicSubscriptions
+    {
+        get
+        {
+            long sum = 0;
+            foreach (var kvp in _topicSubscribers)
+            {
+                sum += kvp.Value.Count;
+            }
+            return sum;
+        }
+    }
+
     public void RegisterConnection(IClientConnection connection)
     {
         var session = connection.Session;
@@ -73,6 +99,10 @@ public sealed class InMemoryConnectionRegistry : IConnectionRegistry
         if (_topicSubscribers.TryGetValue(topic, out var subs))
         {
             subs.TryRemove(connectionId, out _);
+            if (subs.IsEmpty)
+            {
+                _topicSubscribers.TryRemove(topic, out _);
+            }
         }
     }
 
@@ -80,7 +110,10 @@ public sealed class InMemoryConnectionRegistry : IConnectionRegistry
     {
         foreach (var kvp in _topicSubscribers)
         {
-            kvp.Value.TryRemove(connectionId, out _);
+            if (kvp.Value.TryRemove(connectionId, out _) && kvp.Value.IsEmpty)
+            {
+                _topicSubscribers.TryRemove(kvp.Key, out _);
+            }
         }
     }
 

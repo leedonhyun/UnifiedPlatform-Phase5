@@ -95,16 +95,69 @@ public sealed record FileLinkPayload(
     string? Sha256 = null
 );
 
-// [JsonSerializable(typeof(InboundControlMessage))]
-// [JsonSerializable(typeof(OutboundControlMessage))]
-// [JsonSerializable(typeof(BinaryFileMetadata))]
-// [JsonSerializable(typeof(BinaryRelayRedirectPayload))]
-// [JsonSerializable(typeof(InitResumableUploadRequest))]
-// [JsonSerializable(typeof(ResumableUploadStatusResponse))]
-// [JsonSerializable(typeof(FileLinkPayload))]
-// [JsonSerializable(typeof(IceServersResponse))]
-// [JsonSerializable(typeof(IceServerConfig))]
-// [JsonSerializable(typeof(DeviceSummaryDto[]))]
+public sealed record DashboardSamplePoint(
+    long UnixMs,
+    int ActiveConnections,
+    int ActiveRooms,
+    double InboundMsgsPerSec,
+    double OutboundFramesPerSec,
+    double PersistAvgMs,
+    int PendingWriteQueue,
+    double CpuPercent,
+    double WorkingSetMb
+);
+
+public sealed record FileUploadProgressPayload(
+    string UploadId,
+    string FileName,
+    long TotalSize,
+    long UploadedBytes,
+    double Percent,
+    string StorageProvider,
+    string State,
+    string? Sha256 = null
+);
+
+public sealed record DashboardSnapshotResponse(
+    string NodeId,
+    int Port,
+    string Runtime,
+    string PersistenceProvider,
+    string BackplaneProvider,
+    string StorageProvider,
+    DateTimeOffset StartedAt,
+    long UptimeSeconds,
+    int ActiveConnections,
+    int PeakConnections,
+    int ActiveRooms,
+    long TotalSubscriptions,
+    long TotalConnectedEver,
+    long TotalDisconnectedEver,
+    long TotalInboundFrames,
+    long TotalInboundBytes,
+    long TotalOutboundFrames,
+    long TotalOutboundBytes,
+    long TotalChatPersisted,
+    int PendingWriteQueue,
+    long TotalBackplanePublished,
+    long TotalBackplaneReceived,
+    long TotalErrors,
+    double InboundMsgsPerSec,
+    double OutboundFramesPerSec,
+    double InboundMbps,
+    double OutboundMbps,
+    double PersistAvgMs,
+    double CpuPercent,
+    double WorkingSetMb,
+    double ManagedHeapMb,
+    int Gen0Collections,
+    int Gen1Collections,
+    int Gen2Collections,
+    int ThreadPoolWorkerThreads,
+    int ThreadPoolCompletionPortThreads,
+    DashboardSamplePoint[] History
+);
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     PropertyNameCaseInsensitive = true,
@@ -116,8 +169,11 @@ public sealed record FileLinkPayload(
 [JsonSerializable(typeof(InitResumableUploadRequest))]
 [JsonSerializable(typeof(ResumableUploadStatusResponse))]
 [JsonSerializable(typeof(FileLinkPayload))]
+[JsonSerializable(typeof(FileUploadProgressPayload))]
 [JsonSerializable(typeof(IceServersResponse))]
 [JsonSerializable(typeof(IceServerConfig))]
 [JsonSerializable(typeof(DeviceSummaryDto[]))]
 [JsonSerializable(typeof(ClusterEnvelope))]
+[JsonSerializable(typeof(DashboardSamplePoint))]
+[JsonSerializable(typeof(DashboardSnapshotResponse))]
 public partial class PlatformJsonContext : JsonSerializerContext;
